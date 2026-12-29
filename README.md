@@ -1,8 +1,19 @@
 # @kldzj/client-ip
 
-Get the visitor's IP from a Node.js or Fetch request. Describe which proxies write the address on the way to
-your app. `clientIp(request)` returns a checked, usable address or `undefined`. Use `clientIp.explain(request)`
-to see why.
+Get the visitor's IP from a Node.js or Fetch request. Tell the library which proxies stand in front of your app.
+`clientIp(request)` returns the address your proxy recorded, or `undefined` when the library can't check who
+recorded it. Use `clientIp.explain(request)` to see why.
+
+With nginx's `$proxy_add_x_forwarded_for`, a visitor can write the start of `req.headers['x-forwarded-for']`. Here
+the visitor at `198.51.100.7` sends `X-Forwarded-For: 203.0.113.66`, first through nginx and then straight to the app.
+
+| Request | First entry | Last entry | `clientIp(req)` |
+|---|---|---|---|
+| Through nginx | `203.0.113.66` | `198.51.100.7` | `198.51.100.7` |
+| Straight to the app | `203.0.113.66` | `203.0.113.66` | `undefined` |
+
+A visitor who picks the address also picks their rate-limit key and can pass an IP allowlist. If you already set
+Express's `trust proxy` or run on Vercel, check [when you don't need this package](#when-reqip-is-enough).
 
 [Find your setup](#find-your-setup) · [Next.js](#nextjs) · [Rate-limit keys](#rate-limit-keys) · [API](#api)
 
@@ -25,11 +36,8 @@ bun add @kldzj/client-ip
 
 ## Quick start
 
-- For nginx to Node.js over loopback, continue below.
-- [Direct connections](#direct-connections-and-loopback) to Node.js, Bun or Deno need the [socket peer](#where-the-peer-exists).
-- Check each hop in [Docker](#docker), [Kubernetes](#when-the-proxys-address-changes) or a [chain of proxies](#more-than-one-proxy).
-- For [Next.js](#nextjs), see Pages Router, [App Router behind Cloudflare and Traefik](#app-router-behind-cloudflare-and-traefik) or [Vercel](#platforms).
-- Check [Fly.io's HTTP and TCP handlers](#flyio) or [PROXY protocol from a TCP load balancer](#proxy-protocol-on-nodejs).
+This example is for nginx on the same host as Node.js. For anything else, start at
+[Find your setup](#find-your-setup), [Next.js](#nextjs) or [Fly.io](#flyio).
 
 Here nginx receives the visitor's connection directly. It connects to Node.js over IPv4 loopback in the same
 network namespace. The socket at the app gives you nginx's address. To pass on the visitor's address, leave
@@ -95,6 +103,26 @@ For the example in [Testing](#testing), `clientIp.explain(req).trace` shows how 
                x-real-ip 198.51.100.7
   bucket       198.51.100.7
 ```
+
+### When `req.ip` is enough
+
+You don't need this package if one of these gives you the address you want.
+
+| Your setup | Read | Watch for |
+|---|---|---|
+| Express with your proxies' addresses in `trust proxy` | `req.ip` | If the proxy sends no `X-Forwarded-For`, you get the proxy's address. |
+| Express with `trust proxy` set to `true` | `req.ip` | Every request has to pass a proxy that replaces `X-Forwarded-For`. nginx's `$proxy_add_x_forwarded_for` keeps the visitor's entry, and `req.ip` returns it. |
+| Express with a number in `trust proxy` | `req.ip` | A request that skips a proxy can choose the address. |
+| Vercel with nothing in front | `x-forwarded-for` | Vercel [overwrites it](https://vercel.com/docs/headers/request-headers#x-forwarded-for) with the client's public IP address. |
+| Fly.io with no other proxy in front, for logs | `Fly-Client-IP` | A caller that bypasses Fly Proxy can send its own. This package only [declares](#checked-and-declared) it too. |
+
+In the Express rows, your proxy has to set `X-Forwarded-For`. If your nginx configuration doesn't, nginx passes on
+the header the visitor sent and `req.ip` can return a forged address.
+
+Use this package where the app can't see the socket, such as self-hosted [App Router](#nextjs). Behind
+[Cloudflare](#is-your-origin-locked-to-cloudflare), an origin secret can show that a request came through your zone.
+An address range can't. The package also gives you [rate-limit keys](#rate-limit-keys) that group IPv6 visitors
+by /64.
 
 ### Checked and declared
 

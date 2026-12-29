@@ -126,6 +126,29 @@ test('the Quick start output matches the nginx configuration and Node.js socket'
   assert.equal(explanation.bucket, clientIp.bucket(request));
 });
 
+test('the opening table shows what the first entry, the last entry and clientIp() give for a forged header', () => {
+  const opening = read('README.md').split('\n## ')[0]!;
+  const table = [...opening.matchAll(/^\|(.*)\|$/gm)].map(([, row]) => row!.split('|').map((cell) => cell.trim()));
+  // The Docker row for $proxy_add_x_forwarded_for.
+  const clientIp = createClientIp({
+    chain: [proxy({ name: 'nginx', writes: 'x-forwarded-for', at: '172.18.0.2' })],
+    onWarning: false,
+  });
+  const [visitor, forged] = ['198.51.100.7', '203.0.113.66'];
+  assert.ok(opening.includes(`\`${visitor}\` sends \`X-Forwarded-For: ${forged}\``), 'the opening names both addresses');
+  const row = (label: string, via?: 'app') => {
+    const { request, peer } = simulate(clientIp, { visitor, server: 'socket', via, sends: [['x-forwarded-for', forged]] });
+    const entries = request.headers.get('x-forwarded-for')!.split(',').map((entry) => entry.trim());
+    return [label, ...[entries[0], entries.at(-1), clientIp(request, { peer })].map((value) => `\`${value}\``)];
+  };
+  assert.deepEqual(table, [
+    ['Request', 'First entry', 'Last entry', '`clientIp(req)`'],
+    ['---', '---', '---', '---'],
+    row('Through nginx'),
+    row('Straight to the app', 'app'),
+  ]);
+});
+
 /** Run the README's direct and Fly HTTP setups with a warning collector. */
 function setup(section: string): { clientIp: ClientIp; warnings: string[] } {
   const block = readmeBlocks().find((example) => example.section === section);
