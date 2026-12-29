@@ -1,0 +1,154 @@
+name: Snapshots
+# Weekly, refetch Cloudflare's ranges and IANA's address registries, and open or update a pull request when either
+# differs from src/data/. A removed range stops matching once released, so the pull request lists removals for review.
+#
+# Two jobs, so the one that runs code never holds a write token. `fetch` regenerates the data and runs the tests with
+# read-only permissions, then hands a patch to `propose`, which opens the pull request. The repository must allow
+# GitHub Actions to create pull requests.
+on:
+  schedule:
+    - cron: '23 5 * * 1'
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: snapshots
+  cancel-in-progress: false
+env:
+  BRANCH: snapshots/update
+jobs:
+  fetch:
+    name: Fetch and test
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    outputs:
+      changed: ${{ steps.compare.outputs.changed }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Setup pnpm
+        uses: pnpm/setup@731dfb6463bbd11c11fd0ee11fe00ed0e36d48a1 # v3.2.0
+        with:
+          install: false
+          cache: true
+      - name: Setup Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      # --if-changed writes nothing when no range or block changed, so a new fetch date alone makes no diff
+      - name: Fetch Cloudflare's ranges
+        run: node scripts/snapshots/cloudflare.mjs --if-changed
+      - name: Fetch IANA's registries
+        run: node scripts/snapshots/iana.mjs --if-changed
+      - name: Compare with the shipped data
+        id: compare
+        run: |
+          if git diff --quiet -- src/data; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "The shipped data is up to date."
+            exit 0
+          fi
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+          mkdir -p "$RUNNER_TEMP/snapshots"
+          git diff --no-ext-diff --binary -- src/data > "$RUNNER_TEMP/snapshots/data.patch"
+          # entries of the data files: '<cidr>', lines of the Cloudflare lists, and ['<cidr>', '<name>', '<kind>'],
+          # lines of the address-class table; a block whose kind changed shows as removed and added
+          list() {
+            git diff --no-ext-diff --unified=0 -- src/data | grep -E "^$1  ['[]" | sed -E "s/^.  (.*),\$/- \`\\1\`/" || true
+          }
+          removed="$(list -)"
+          added="$(list '\+')"
+          {
+            echo "The weekly run of \`scripts/snapshots/cloudflare.mjs\` and \`scripts/snapshots/iana.mjs\` found new data. The tests passed on it in the run that opened this pull request."
+            echo
+            echo "### Removed: review by hand"
+            echo
+            echo "A removed range stops matching \`ipRanges('cloudflare')\` and the \`cloudflare\` hop, or changes how an address is classified, once this is released. Check each one against Cloudflare's or IANA's announcement before merging."
+            echo
+            echo "${removed:-None.}"
+            echo
+            echo "### Added"
+            echo
+            echo "${added:-None.}"
+            echo
+            echo "### After merging"
+            echo
+            echo "Set package.json to the next version, add a line under its \`## <version>\` heading in CHANGELOG.md, and release it. The release commit adds the heading's date."
+          } > "$RUNNER_TEMP/snapshots/body.md"
+          cat "$RUNNER_TEMP/snapshots/body.md" >> "$GITHUB_STEP_SUMMARY"
+      - name: Install
+        if: steps.compare.outputs.changed == 'true'
+        run: pnpm install --frozen-lockfile
+      - name: Test on the new data
+        if: steps.compare.outputs.changed == 'true'
+        run: pnpm test
+      - name: Test types
+        if: steps.compare.outputs.changed == 'true'
+        run: pnpm test:types
+      - name: Hand the patch to the next job
+        if: steps.compare.outputs.changed == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: snapshots
+          path: ${{ runner.temp }}/snapshots
+          retention-days: 7
+          if-no-files-found: error
+  propose:
+    name: Open or update the pull request
+    needs: fetch
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+      # to dispatch CI on the branch, which a pull request opened with the workflow token doesn't start
+      actions: write
+    steps:
+      # this job runs no code from the repository or the network, only git and gh, so it may keep the credentials
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: true
+      - name: Close a pull request the data no longer needs
+        if: needs.fetch.outputs.changed != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          number="$(gh pr list --head "$BRANCH" --state open --json number --jq '.[0].number // empty')"
+          if [ -n "$number" ]; then
+            gh pr close "$number" --delete-branch --comment "The shipped data matches Cloudflare's and IANA's again, so this update is no longer needed."
+          fi
+      - name: Take the patch
+        if: needs.fetch.outputs.changed == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: snapshots
+          path: ${{ runner.temp }}/snapshots
+      - name: Push the branch and open or update the pull request
+        if: needs.fetch.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE: ${{ github.event.repository.default_branch }}
+        run: |
+          patch="$RUNNER_TEMP/snapshots/data.patch"
+          # the patch may touch the data files only
+          outside="$(git apply --numstat "$patch" | cut -f3 | grep -v '^src/data/' || true)"
+          if [ -n "$outside" ]; then
+            echo "::error::The patch touches files outside src/data/: $outside"
+            exit 1
+          fi
+          git switch --create "$BRANCH"
+          git apply --index "$patch"
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            commit --quiet --message 'chore: refresh the shipped cloudflare ranges and address classes'
+          git push --force origin "HEAD:refs/heads/$BRANCH"
+          title='chore: refresh the shipped cloudflare ranges and address classes'
+          body="$RUNNER_TEMP/snapshots/body.md"
+          number="$(gh pr list --head "$BRANCH" --state open --json number --jq '.[0].number // empty')"
+          if [ -n "$number" ]; then
+            gh pr edit "$number" --title "$title" --body-file "$body"
+          else
+            gh pr create --head "$BRANCH" --base "$BASE" --title "$title" --body-file "$body"
+          fi
+          gh workflow run test.yml --ref "$BRANCH"

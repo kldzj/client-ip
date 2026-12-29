@@ -1,0 +1,3 @@
+# Our own decoder installs without pnpm's release-age wait.
+minimumReleaseAgeExclude:
+  - '@kldzj/proxy-protocol'

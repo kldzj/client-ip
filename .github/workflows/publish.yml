@@ -1,0 +1,206 @@
+name: Publish
+# A version tag (v*) runs the full test matrix, builds, stages the package on npm for approval with 2FA, and drafts a
+# GitHub release. Rerun only failed jobs after a failure. The NPM_STAGE_TOKEN secret is for a first version only.
+on:
+  push:
+    tags:
+      - 'v*'
+permissions: {}
+concurrency:
+  group: publish-${{ github.ref }}
+  cancel-in-progress: false
+defaults:
+  run:
+    shell: bash
+jobs:
+  test:
+    uses: ./.github/workflows/test.yml
+    permissions:
+      contents: read
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      dist-tag: ${{ steps.release.outputs.dist-tag }}
+      prerelease: ${{ steps.release.outputs.prerelease }}
+      package: ${{ steps.pack.outputs.package }}
+      tarball: ${{ steps.pack.outputs.tarball }}
+      sha256: ${{ steps.pack.outputs.sha256 }}
+      notes-sha256: ${{ steps.pack.outputs.notes-sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Setup pnpm
+        uses: pnpm/setup@731dfb6463bbd11c11fd0ee11fe00ed0e36d48a1 # v3.2.0
+        with:
+          install: false
+      - name: Setup Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false # no dependency cache for a build that ships
+      - name: Check the tag and the CHANGELOG
+        id: release
+        uses: kldzj/prepare-npm-release@cb5fb255474387745434fcfdade8864fab51e6c4
+      - name: Install
+        run: pnpm install --frozen-lockfile --ignore-scripts # no dependency needs its install scripts
+      - name: Build
+        run: pnpm build
+      - name: Pack
+        id: pack
+        run: |
+          mkdir -p "$RUNNER_TEMP/release"
+          npm pack --ignore-scripts --json --pack-destination "$RUNNER_TEMP/release" > "$RUNNER_TEMP/pack.json"
+          package=$(node -p "require(process.env.RUNNER_TEMP + '/pack.json')[0].name")
+          tarball=$(node -p "require(process.env.RUNNER_TEMP + '/pack.json')[0].filename")
+          node scripts/check-package.cjs "$RUNNER_TEMP/release/$tarball"
+          sha256=$(sha256sum "$RUNNER_TEMP/release/$tarball" | cut -d ' ' -f 1)
+          notes_sha256=$(sha256sum "$RUNNER_TEMP/release/notes.md" | cut -d ' ' -f 1)
+          {
+            echo "package=$package"
+            echo "tarball=$tarball"
+            echo "sha256=$sha256"
+            echo "notes-sha256=$notes_sha256"
+          } >> "$GITHUB_OUTPUT"
+          node <<'EOF' >> "$GITHUB_STEP_SUMMARY"
+          const [pack] = JSON.parse(require('node:fs').readFileSync(`${process.env.RUNNER_TEMP}/pack.json`, 'utf8'));
+          console.log(`### ${pack.id}, built to be staged\n`);
+          console.log(`- File: ${pack.filename}, ${pack.entryCount} files`);
+          console.log(`- SHASUM: \`${pack.shasum}\``);
+          console.log(`- Integrity: \`${pack.integrity}\``);
+          EOF
+      - name: Check that the packed package loads
+        run: bash scripts/smoke.sh node "$RUNNER_TEMP/release/$TARBALL"
+        env:
+          TARBALL: ${{ steps.pack.outputs.tarball }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: ${{ runner.temp }}/release/
+          if-no-files-found: error
+  # the only job that can publish, so it runs no project or dependency code
+  stage:
+    needs: [test, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      id-token: write # npm trusted publishing and provenance
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: release
+      # no registry-url, because the stage step decides how npm logs in
+      - name: Setup Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Check the tarball and npm
+        run: |
+          echo "$SHA256  release/$TARBALL" | sha256sum --check --strict
+          npm_version=$(npm --version)
+          node -e 'const [major, minor] = process.argv[1].split(".").map(Number);
+                   process.exit(major > 11 || (major === 11 && minor >= 15) ? 0 : 1)' "$npm_version" || {
+            echo "::error::npm $npm_version cannot stage a publish: 11.15.0 or later is needed."
+            exit 1
+          }
+        env:
+          TARBALL: ${{ needs.build.outputs.tarball }}
+          SHA256: ${{ needs.build.outputs.sha256 }}
+      - name: Stage on npm
+        run: |
+          # npm tries OIDC first. The token is a fallback for a package that has no trusted publisher yet.
+          if [ -n "$NPM_STAGE_TOKEN" ]; then
+            export NPM_CONFIG_USERCONFIG="$RUNNER_TEMP/stage.npmrc"
+            # npm expands the variable itself, so the token never reaches the disk
+            # shellcheck disable=SC2016
+            echo '//registry.npmjs.org/:_authToken=${NPM_STAGE_TOKEN}' > "$NPM_CONFIG_USERCONFIG"
+          fi
+          # `./` matters: npm would read `release/<file>` as a GitHub repository.
+          status=0
+          npm stage publish "./release/$TARBALL" --ignore-scripts --access public --provenance --tag "$DIST_TAG" 2>&1 |
+            tee "$RUNNER_TEMP/stage.log" || status=$?
+          {
+            if [ "$status" = 0 ]; then
+              echo "### Staged on npm under \`$DIST_TAG\`"
+              echo
+              echo "Use \`npm stage view <stage-id>\` with the ID from the log below. Match the package, version, tag and SHASUM to this build."
+              echo "Follow the build job's **npm tags** checks before approving under Staged Packages on npmjs.com."
+              echo "Keep the GitHub release in draft until this version is published on npm."
+              if [ -n "$NPM_STAGE_TOKEN" ]; then
+                echo
+                echo "### After approval"
+                echo
+                echo "This run had the \`NPM_STAGE_TOKEN\` secret. After approving the version, make this workflow the package's trusted publisher if it isn't one yet, then delete the secret and revoke the token."
+                echo
+                echo "\`npm trust github $PACKAGE --repo $GITHUB_REPOSITORY --file publish.yml --allow-stage-publish\`"
+                echo
+                echo "npm removes a trusted publisher that hasn't published within two days of being added. Check that it is still there shortly before the next release."
+              fi
+            else
+              echo "### Staging on npm failed"
+              log="$RUNNER_TEMP/stage.log"
+              hint=''
+              if grep -Eq '\bcode E422\b' "$log" && grep -Eqi '^npm error .*provenance' "$log"; then
+                hint="npm refused the provenance statement. It needs a public GitHub repository that matches \`repository.url\` in package.json."
+              elif grep -Eq '\bcode (ENEEDAUTH|E401)\b' "$log"; then
+                if [ -n "$NPM_STAGE_TOKEN" ]; then
+                  hint="npm refused its credentials. If this run used the \`NPM_STAGE_TOKEN\` secret, check that the token can stage this package and hasn't expired or been revoked."
+                else
+                  hint="npm had no credentials it accepts. A package's first version needs a stage-only token. Save it as the repository secret \`NPM_STAGE_TOKEN\`, then rerun the failed jobs. Later versions need this workflow as the package's trusted publisher."
+                fi
+              elif grep -Eq '\bcode (E403|E404)\b' "$log"; then
+                if [ -n "$NPM_STAGE_TOKEN" ]; then
+                  hint="npm refused the request, and the log below gives its reason. If the reason is access, check that the \`NPM_STAGE_TOKEN\` token, or the package's trusted publisher if it has one, can stage this package. npm uses these codes for other refusals too, such as E403 for a version that already exists."
+                else
+                  hint="npm refused the request, and the log below gives its reason. If the reason is access, check that the package's trusted publisher names this repository and publish.yml and allows staging. npm uses these codes for other refusals too, such as E403 for a version that already exists."
+                fi
+              fi
+              if [ -n "$hint" ]; then
+                echo
+                echo "$hint"
+              fi
+            fi
+            echo
+            echo '```'
+            cat "$RUNNER_TEMP/stage.log"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
+        env:
+          TARBALL: ${{ needs.build.outputs.tarball }}
+          DIST_TAG: ${{ needs.build.outputs.dist-tag }}
+          PACKAGE: ${{ needs.build.outputs.package }}
+          NPM_STAGE_TOKEN: ${{ secrets.NPM_STAGE_TOKEN }}
+  # a job of its own, so that re-running it does not stage again
+  release:
+    needs: [build, stage]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write # the draft GitHub release
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: release
+      - name: Draft the GitHub release
+        run: |
+          echo "$NOTES_SHA256  release/notes.md" | sha256sum --check --strict
+          args=(--draft --verify-tag --title "$GITHUB_REF_NAME" --notes-file release/notes.md)
+          if [ "$PRERELEASE" = true ]; then args+=(--prerelease); fi
+          gh release create "$GITHUB_REF_NAME" "${args[@]}"
+          if [ "$DIST_TAG" != latest ] && [ "$PRERELEASE" != true ]; then
+            # GitHub ignores make_latest on a draft and sets it when the draft is published
+            printf '%s\n' '### Publishing the draft' '' "Publish it with \`gh release edit $GITHUB_REF_NAME --draft=false --latest=false\`, so that it doesn't become the repository's latest release." >> "$GITHUB_STEP_SUMMARY"
+          fi
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+          PRERELEASE: ${{ needs.build.outputs.prerelease }}
+          DIST_TAG: ${{ needs.build.outputs.dist-tag }}
+          NOTES_SHA256: ${{ needs.build.outputs.notes-sha256 }}

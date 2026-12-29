@@ -1,0 +1,14 @@
+{
+  "name": "client-ip-smoke-workerd",
+  "private": true,
+  "description": "Runs the smoke checks in workerd, the Cloudflare Workers runtime. Kept out of the library's own package.json.",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "packageManager": "pnpm@12.29.0",
+  "devDependencies": {
+    "esbuild": "0.28.2",
+    "miniflare": "5.20261208.1"
+  }
+}

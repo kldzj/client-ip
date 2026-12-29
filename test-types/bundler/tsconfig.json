@@ -1,0 +1,12 @@
+{
+  // The resolution most apps with a bundler use, Next.js among them: the `import` condition, without file extensions.
+  "compilerOptions": {
+    "strict": true,
+    "noEmit": true,
+    "target": "es2022",
+    "module": "preserve",
+    "moduleResolution": "bundler",
+    "types": ["node"]
+  },
+  "files": ["../esm.mts", "consumer.ts"]
+}

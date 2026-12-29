@@ -1,0 +1,4 @@
+# Their install scripts only check the platform binary, which pnpm installs from their optional dependencies.
+allowBuilds:
+  esbuild: false
+  workerd: false

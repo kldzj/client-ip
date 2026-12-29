@@ -1,0 +1,14 @@
+{
+  // Compiles the consumers against the built package, imported by its own name: cjs.cts and readme.ts as CommonJS
+  // (the package's own folder has no "type"), esm.mts as an ES module. Needs `pnpm build` first.
+  "compilerOptions": {
+    "strict": true,
+    "exactOptionalPropertyTypes": true,
+    "noEmit": true,
+    "target": "es2022",
+    "module": "nodenext",
+    "moduleResolution": "nodenext",
+    "types": ["node"]
+  },
+  "include": ["*.ts", "*.cts", "*.mts"]
+}

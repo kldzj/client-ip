@@ -1,0 +1,20 @@
+{
+  // The CommonJS build, dist/cjs. tsconfig.esm.json builds dist/esm from the same sources.
+  "compilerOptions": {
+    "target": "es2022",
+    "module": "nodenext",
+    "moduleResolution": "nodenext",
+    "rootDir": "src",
+    "outDir": "dist/cjs",
+    "declaration": true,
+    "sourceMap": true,
+    "inlineSources": true,
+    "strict": true,
+    "skipLibCheck": true,
+    "forceConsistentCasingInFileNames": true,
+    // The library runs where there is no Node.js: no Node.js types, and only the Web APIs a Worker has.
+    "lib": ["es2022", "webworker"],
+    "types": []
+  },
+  "include": ["src"]
+}

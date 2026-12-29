@@ -1,0 +1,10 @@
+{
+  // The ES module build, dist/esm. scripts/dist-package-json.cjs marks the folder as ESM afterwards. A relative import
+  // in src/ names its .js file, which test/source-rules.test.ts checks, as Node.js resolves no other form.
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "module": "es2022",
+    "moduleResolution": "bundler",
+    "outDir": "dist/esm"
+  }
+}
