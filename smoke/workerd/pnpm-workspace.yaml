@@ -2,3 +2,6 @@
 allowBuilds:
   esbuild: false
   workerd: false
+# miniflare pins a ws version with known vulnerabilities.
+overrides:
+  ws: 8.23.4
