@@ -26,5 +26,11 @@ updates:
       - /examples/hono-nginx
       - /examples/nextjs-cloudflare-traefik
       - /examples/node-proxy-protocol
+    # Stay on nginx's stable branch and on HAProxy's long-term one. Move to the next one by hand.
+    ignore:
+      - dependency-name: nginx/nginx-unprivileged
+        update-types: [version-update:semver-major, version-update:semver-minor]
+      - dependency-name: haproxy
+        update-types: [version-update:semver-major, version-update:semver-minor]
     patterns: ['*']
     multi-ecosystem-group: examples
