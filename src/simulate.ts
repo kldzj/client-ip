@@ -3,7 +3,7 @@
 
 import { type ClientIp, chainOf } from './client-ip.js';
 import { ClientIpConfigError } from './errors.js';
-import type { CompiledChain, CompiledHop, HopDefinition } from './hop.js';
+import { activeSecret, type CompiledChain, type CompiledHop, type HopDefinition, otherVersion, type SecretCheck } from './hop.js';
 import { readEnv } from './internal/env.js';
 import { markSimulated } from './internal/registry.js';
 import { quote } from './internal/text.js';
@@ -102,8 +102,7 @@ function refuse(issues: readonly Issue[]): never {
 }
 
 /** The value the hop's config line sets as its origin secret. */
-function secretValue(hop: CompiledHop): string {
-  const secret = hop.definition.secret!;
+function secretValue(hop: CompiledHop, secret: SecretCheck): string {
   const problem = secret.ready();
   if (problem !== undefined) refuse([{ where: hop.where, message: `${problem}. simulate() sends the value the hop's config line sets: set it first.` }]);
   const value = secret.simulated?.();
@@ -158,7 +157,8 @@ function pass(hop: CompiledHop, lines: Lines, from: string, direct: boolean): vo
       if (writes?.list === 'forwarded') lines.append('forwarded', forwardedFor(from));
     }
   }
-  if (definition.secret !== undefined) lines.set(definition.secret.header, secretValue(hop));
+  const secret = activeSecret(hop);
+  if (secret !== undefined) lines.set(secret.header, secretValue(hop, secret));
 }
 
 /** The options checked, or a refusal listing every problem. */
@@ -232,8 +232,9 @@ function shownValue(value: unknown): string {
 /**
  * The request and peer your declared chain would deliver, for testing your app's wiring. Hops get fixed addresses
  * (Cloudflare 173.245.48.1, the first host of a hop's `at`, else 192.0.2.N for hop N), and each origin secret is set to
- * its real value, as the hop would set it, so keep the output out of logs and snapshots. Platform hops skip their
- * first-use check for the Requests it makes. Throws a ClientIpConfigError when NODE_ENV is 'production'.
+ * its real value, as the hop would set it, so keep the output out of logs and snapshots. A secret that
+ * originSecretFromEnv() has off isn't set. Platform hops skip their first-use check for the Requests it makes. Throws
+ * a ClientIpConfigError when NODE_ENV is 'production'.
  */
 export function simulate(clientIp: ClientIp, options: SimulateOptions): Simulated {
   if (readEnv('NODE_ENV') === 'production') {
@@ -241,6 +242,11 @@ export function simulate(clientIp: ClientIp, options: SimulateOptions): Simulate
   }
   const chain = chainOf(clientIp);
   if (chain === undefined) refuse([{ where: 'clientIp', message: 'is not an instance createClientIp() made.' }]);
+  const others = chain.hops.flatMap((hop) => {
+    const message = otherVersion(hop.definition.secret, 'simulate()');
+    return message === undefined ? [] : [{ where: hop.where, message }];
+  });
+  if (others.length > 0) refuse(others);
   const { visitor, server, sends, via } = checked(chain, options);
 
   const lines = new Lines();

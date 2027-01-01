@@ -45,7 +45,7 @@ test('the options: an object, known keys, ipv6Prefix 1-128, privateVisitors a bo
 test('option messages end in one punctuation mark and name each type with its article', () => {
   assert.deepEqual(issues({ chain: [], declaredBucket: 'peer' }), [{ where: "'declaredBucket'", message: "isn't an option. Did you mean declaredBuckets?" }]);
   assert.deepEqual(issues({ chain: [], buckets: 'peer' }), [
-    { where: "'buckets'", message: "isn't an option: createClientIp() takes chain, ipv6Prefix, declaredBuckets, privateVisitors, onWarning." },
+    { where: "'buckets'", message: "isn't an option: createClientIp() takes chain, ipv6Prefix, declaredBuckets, untilEnforced, privateVisitors, onWarning." },
   ]);
   for (const [value, shown] of [
     [{}, 'an object'], [() => 'peer', 'a function'], [1n, 'a bigint'], [Symbol('peer'), 'a symbol'], [['peer'], 'an array'],

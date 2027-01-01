@@ -1,5 +1,5 @@
-// Runs the smoke checks in workerd through Miniflare, as a Worker with no `process` and as Workers whose process.env
-// holds their text bindings (see configs). Run by scripts/smoke.sh workerd.
+// Runs the smoke checks in workerd through Miniflare, as a Worker with no `process`, as Workers whose process.env holds
+// their text bindings and as ones whose process.env lacks them (see configs). Run by scripts/smoke.sh workerd.
 // Argument: the project the packed package is installed in.
 import { copyFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -39,6 +39,27 @@ const configs = [
     compatibilityDate: '2026-12-01',
     compatibilityFlags: [],
     bindings: { KLDZJ_CLIENT_IP_SMOKE: 'yes', EXPECT_ENV: 'yes' },
+    process: 'object',
+  },
+  {
+    name: 'workerd (compatibility date 2025-03-01, nodejs_compat, empty process.env)',
+    compatibilityDate: '2025-03-01',
+    compatibilityFlags: ['nodejs_compat'],
+    bindings: { KLDZJ_CLIENT_IP_SMOKE: 'yes' },
+    process: 'object',
+  },
+  {
+    name: 'workerd (compatibility date 2025-03-01, nodejs_compat, process.env without the bindings)',
+    compatibilityDate: '2025-03-01',
+    compatibilityFlags: ['nodejs_compat'],
+    bindings: { KLDZJ_CLIENT_IP_SMOKE: 'yes', PROCESS_ENV_EXTRA: 'set by code' },
+    process: 'object',
+  },
+  {
+    name: 'workerd (compatibility date 2025-03-01, nodejs_compat, no navigator, process.env without the bindings)',
+    compatibilityDate: '2025-03-01',
+    compatibilityFlags: ['nodejs_compat', 'no_global_navigator'],
+    bindings: { KLDZJ_CLIENT_IP_SMOKE: 'yes', PROCESS_ENV_EXTRA: 'set by code' },
     process: 'object',
   },
   {

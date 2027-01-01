@@ -3,9 +3,9 @@
 // and no secret's value appears, only whether it was valid.
 
 import type { UnknownReason } from './errors.js';
-import type { CompiledChain } from './hop.js';
+import { type CompiledChain, declaredBuckets, untilEnforced } from './hop.js';
 import { quote } from './internal/text.js';
-import type { Evaluated, Outcome } from './walk.js';
+import { acceptedDeclared, type Evaluated, type Outcome } from './walk.js';
 
 interface Base {
   /** The rate-limit bucket for this evaluation, including when there is no usable address. */
@@ -28,7 +28,10 @@ export interface Known extends Base {
   readonly anchor?: 'peer' | 'secret' | 'platform' | 'dev-loopback';
   /** The header read, e.g. 'cf-connecting-ip'. Absent for an answer from the peer. */
   readonly header?: string;
-  /** What the bare call and within() go by: checked, and not private unless privateVisitors. */
+  /**
+   * Checked, and not private unless privateVisitors. within() goes by it, and so does the bare call, except that
+   * untilEnforced lets the bare call return a declared address too.
+   */
   readonly usable: boolean;
 }
 
@@ -95,12 +98,13 @@ function traced(summary: string, { outcome, trace, request }: Evaluated, chain: 
   }
   lines.push(`${pad('bucket')}${bucket}`);
   if (outcome.kind === 'known' && outcome.trust === 'declared') {
-    const meaning = chain.declaredBuckets === 'address'
+    const meaning = declaredBuckets(chain) === 'address'
       ? 'callers who control the declared address can choose this key'
       : bucket === 'declared' || bucket === 'unverified'
         ? 'visitors without a peer key share this limit'
         : 'visitors with the same peer key share this limit';
     lines.push(`${pad('')}${meaning}`);
+    if (acceptedDeclared(outcome, chain)) lines.push(`${pad('')}clientIp() returns this address until ${untilEnforced(chain)} is true (untilEnforced)`);
   }
   if (request !== undefined && outcome.kind !== 'unknown') {
     // a header another hop writes, reads or witnesses is read after all, and a secret header is never shown; chain.reads

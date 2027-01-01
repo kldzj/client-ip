@@ -10,6 +10,7 @@ import {
   cloudflare,
   cloudflareTunnel,
   createClientIp,
+  type EnvOriginSecret,
   type EnvRanges,
   type Explanation,
   fromEnv,
@@ -22,6 +23,7 @@ import {
   type Known,
   type ListHeader,
   type OriginSecret,
+  originSecretFromEnv,
   type PeerLike,
   type PeerOption,
   proxies,
@@ -126,7 +128,26 @@ const notHopName: HopName = 'nginx';
 const originSecret: OriginSecret = { header: 'x-origin-auth', value: fromEnv('CF_ORIGIN_SECRET', 'CF_ORIGIN_SECRET_PREVIOUS') };
 const rotating: OriginSecret = { header: 'x-proxy-auth', value: ['a-new-value', 'an-old-value'], enforce: false };
 const secretValue: Secret | undefined = fromEnv('PROXY_SECRET')();
+const switched: EnvOriginSecret = originSecretFromEnv({ header: 'x-origin-auth', value: ['ORIGIN_SECRET', 'ORIGIN_SECRET_NEXT'], enforce: 'ORIGIN_ENFORCE' });
+originSecretFromEnv({ header: 'x-origin-auth', value: 'ORIGIN_SECRET', enforce: 'ORIGIN_ENFORCE' });
+// @ts-expect-error every variable is named: there is no default
+originSecretFromEnv({ header: 'x-origin-auth', value: 'ORIGIN_SECRET' });
+// @ts-expect-error enforce is the variable's name, not its value
+originSecretFromEnv({ header: 'x-origin-auth', value: 'ORIGIN_SECRET', enforce: true });
+// @ts-expect-error a spread loses the variables
+cloudflare({ originSecret: { ...switched } });
+// @ts-expect-error the switch decides, so enforce can't be added
+cloudflare({ originSecret: { ...switched, enforce: false } });
+// @ts-expect-error only originSecretFromEnv() makes one
+const handmade: EnvOriginSecret = {};
+// @ts-expect-error originSecretFromEnv() makes the whole option, not its value
+const nestedSecret: OriginSecret = { header: 'x-origin-auth', value: switched };
 const hops: Hop[] = [
+  cloudflare({ originSecret: switched }),
+  cloudflareTunnel({ originSecret: switched }),
+  traefik({ originSecret: switched }),
+  caddy({ originSecret: switched }),
+  proxy({ name: 'cdn', writes: 'x-forwarded-for', originSecret: switched }),
   ...hopNames,
   cloudflare(),
   cloudflare({ originSecret, ranges: ['192.0.2.0/24'] }),
@@ -169,6 +190,9 @@ createClientIp({ ...options, declaredBuckets: 'peer' });
 createClientIp({ ...options, declaredBuckets: 'address' });
 // @ts-expect-error only 'peer' and 'address' are supported
 createClientIp({ ...options, declaredBuckets: 'per-address' });
+createClientIp({ ...options, untilEnforced: 'accept-declared' });
+// @ts-expect-error the only value is 'accept-declared'
+createClientIp({ ...options, untilEnforced: true });
 createClientIp({ chain: [], onWarning: false });
 // the platforms are named only, and each is the whole chain
 const platformChains: ClientIpOptions['chain'][] = [['vercel'], ['cloudflare-worker'], ['next-dev']];
@@ -204,6 +228,7 @@ const bucket: string = clientIp.bucket(nodeRequest);
 const allowedHere: boolean = clientIp.within(fetchRequest, office, { peer: null });
 const allowedByEnv: boolean = clientIp.within(fetchRequest, admins);
 const isInternal: boolean = clientIp.internal(nodeRequest, { peer: socket });
+const refused: boolean = clientIp.refuses(nodeRequest, { peer: socket });
 const description: string = clientIp.describe();
 // @ts-expect-error a request, not an address
 clientIp('198.51.100.7');
@@ -251,8 +276,8 @@ switch (explained.kind) {
 explained.summary = 'changed';
 // @ts-expect-error only a known answer has an ip of its own
 const explainedIp: string = explained.ip;
-void [notHopName, secretValue, writes, listHeader, singleHeader, at, spec, forgedSpec, numberSecret, platformChains, peerOptions, answer, answerFromPeer, bucket];
-void [allowedHere, allowedByEnv, isInternal, description, alwaysText, lines, explainedIp];
+void [notHopName, secretValue, writes, listHeader, singleHeader, at, spec, forgedSpec, numberSecret, nestedSecret, handmade, platformChains, peerOptions, answer, answerFromPeer, bucket];
+void [allowedHere, allowedByEnv, isInternal, refused, description, alwaysText, lines, explainedIp];
 
 // ---- The testing entry ----
 const simulateOptions: SimulateOptions = { visitor: '198.51.100.7', server: 'socket', sends: [['x-forwarded-for', '203.0.113.9']], via: 'app' };

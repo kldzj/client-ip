@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { compileFunction } from 'node:vm';
-import { type ClientIp, type ClientIpOptions, cloudflare, createClientIp, proxy, traefik } from '../src/index';
+import { type ClientIp, type ClientIpOptions, cloudflare, createClientIp, originSecretFromEnv, proxy, traefik } from '../src/index';
 import { simulate } from '../src/testing';
 
 // test-types/readme.ts compiles every TypeScript block of the README (pnpm test:types). These tests check that it holds
@@ -213,6 +215,113 @@ test('the App Router example shows the forwarded suffix and the comparison under
   assert.equal(example, agreement.trim());
 });
 
+const ROLLOUT = ['CF_ORIGIN_SECRET', 'CF_ORIGIN_SECRET_NEXT', 'CF_ORIGIN_ENFORCE'] as const;
+const GOOD = 'q8Zr0dWm3Yk1Jx7Vb2Nc5Hs9Tf4Lp6Ge0Ua8Oi2Ey1R';
+const MODES = { off: [], 'report-only': [GOOD, GOOD], enforced: [GOOD, GOOD, 'true'] } as const;
+
+/** Runs `fn` with the instance of "Rolling out the secret" in each mode. */
+async function inEachMode(fn: (clientIp: ClientIp, mode: keyof typeof MODES) => unknown): Promise<void> {
+  const [instance] = readmeBlocks().filter(({ section }) => section === 'Rolling out the secret');
+  const create = (options: ClientIpOptions) => createClientIp({ ...options, onWarning: false });
+  const saved = ROLLOUT.map((name) => process.env[name]);
+  const put = (values: readonly (string | undefined)[]): void => ROLLOUT.forEach((name, i) => {
+    const value = values[i];
+    if (value === undefined) delete process.env[name];
+    else process.env[name] = value;
+  });
+  try {
+    for (const mode of Object.keys(MODES) as (keyof typeof MODES)[]) {
+      put(MODES[mode]);
+      const clientIp = compileFunction(`${instance!.code.replace('export const', 'const')}\nreturn clientIp;`, ['createClientIp', 'cloudflare', 'originSecretFromEnv', 'traefik'])(create, cloudflare, originSecretFromEnv, traefik) as ClientIp;
+      await fn(clientIp, mode);
+    }
+  } finally {
+    put(saved);
+  }
+}
+
+const CF = { 'cf-connecting-ip': '198.51.100.7', 'x-forwarded-for': '198.51.100.7, 173.245.48.1' };
+
+test('the 403 examples refuse in a Fetch handler and on node:http once the secret is enforced, and only then', async () => {
+  const [, fetchGuard, nodeGuard] = readmeBlocks().filter(({ section }) => section === 'Rolling out the secret');
+  const onFetch = compileFunction(`${fetchGuard!.code}\nreturn new Response(visitor);`, ['clientIp', 'request']);
+  const onNode = compileFunction(`${nodeGuard!.code}\nres.end(visitor);`, ['clientIp', 'req', 'res']);
+  await inEachMode(async (clientIp, mode) => {
+    const server = createServer((req, res) => onNode(clientIp, req, res));
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    try {
+      const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/`;
+      for (const [sent, valid] of [[{}, false], [{ 'x-origin-auth': 'guess' }, false], [{ 'x-origin-auth': GOOD }, true]] as const) {
+        const headers = { ...CF, ...sent };
+        for (const response of [onFetch(clientIp, new Request(url, { headers })) as Response, await fetch(url, { headers })]) {
+          const expected = mode === 'enforced' && !valid ? [403, 'Forbidden'] : [200, '198.51.100.7'];
+          assert.deepEqual([response.status, await response.text()], expected, mode);
+        }
+      }
+    } finally {
+      server.closeAllConnections();
+      await new Promise((resolve) => server.close(resolve));
+    }
+  });
+});
+
+test('the proxy.ts example refuses all but the exempt paths, and its matcher leaves out only what the text names', async () => {
+  const block = readmeBlocks().find(({ code }) => code.startsWith('// proxy.ts'));
+  assert.ok(block);
+  const code = block.code.replace(/export /g, '').replace('request: Request', 'request');
+  const [proxyFile, config] = compileFunction(`${code}\nreturn [(clientIpOfMode) => (clientIp = clientIpOfMode, proxy), config];`, ['clientIp'])() as [(clientIp: ClientIp) => (request: Request) => Response | undefined, { matcher: string[] }];
+  await inEachMode((clientIp, mode) => {
+    const run = proxyFile(clientIp);
+    const status = (path: string, secret?: string) => run(new Request(`https://example.com${path}`, { headers: { ...CF, ...(secret === undefined ? {} : { 'x-origin-auth': secret }) } }))?.status;
+    for (const path of ['/', '/api/health/', '/api/health2', '/API/health', '/api/cron/cleanup', '/api/upload']) {
+      assert.equal(status(path), mode === 'enforced' ? 403 : undefined, path);
+      assert.equal(status(path, GOOD), undefined);
+    }
+    for (const path of ['/api/health', '/api/health?x=1']) assert.equal(status(path), undefined);
+  });
+  const matches = (path: string) => config.matcher.some((pattern) => new RegExp(`^${pattern}$`).test(path));
+  for (const path of ['/', '/account', '/_next/image', '/_next/staticky', '/api/upload', '/x/_next/static/a.js']) assert.ok(matches(path), path);
+  assert.ok(!matches('/_next/static/a.js'));
+
+  // the exception that the text offers for uploads
+  const exceptions = /such as `(_next\/static\/\|[^`]+)`/.exec(read('README.md'))?.[1];
+  assert.ok(exceptions);
+  const streaming = new RegExp(`^/((?!${exceptions}).*)$`);
+  for (const path of ['/', '/api/uploads', '/api/upload/x']) assert.ok(streaming.test(path), path);
+  for (const path of ['/_next/static/a.js', '/api/upload']) assert.ok(!streaming.test(path), path);
+});
+
+test('the upload route refuses by itself', async () => {
+  const block = readmeBlocks().find(({ code }) => code.startsWith('// app/api/upload/route.ts'));
+  assert.ok(block);
+  const code = block.code.replace(/^import .*$/gm, '').replace('export ', '').replace('request: Request', 'request');
+  const post = compileFunction(`${code}\nreturn POST(request);`, ['clientIp', 'request', 'saveUpload']);
+  await inEachMode(async (clientIp, mode) => {
+    for (const [sent, valid] of [[{}, false], [{ 'x-origin-auth': GOOD }, true]] as const) {
+      let saved = 0;
+      const request = new Request('https://example.com/api/upload', { method: 'POST', headers: { ...CF, ...sent } });
+      const response = (await post(clientIp, request, async () => void saved++)) as Response;
+      assert.deepEqual([response.status, saved], mode === 'enforced' && !valid ? [403, 0] : [204, 1], mode);
+    }
+  });
+});
+
+test('the account and network example accepts only checked addresses in every mode of the rollout', async () => {
+  const example = readmeBlocks().find(({ section }) => section === 'Combining account and network limits')!;
+  const report = compileFunction(`return (async () => {\n${example.code}\nreturn new Response(null, { status: 204 });\n})();`,
+    ['clientIp', 'request', 'getVerifiedSession', 'accountLimit', 'networkLimit']);
+  await inEachMode(async (clientIp, mode) => {
+    const counted: string[] = [];
+    const limit = { allow: async (key: string) => counted.push(key) > 0 };
+    const send = async (secret?: string): Promise<number> => {
+      const request = new Request('https://example.com/', { headers: { ...CF, ...(secret === undefined ? {} : { 'x-origin-auth': secret }) } });
+      return ((await report(clientIp, request, async () => ({ user: { id: 'u' } }), limit, limit)) as Response).status;
+    };
+    assert.deepEqual([await send(), await send('guess'), await send(GOOD)], [403, 403, mode === 'off' ? 403 : 204], mode);
+    assert.deepEqual(counted, mode === 'off' ? [] : ['report:account:u', 'report:network:198.51.100.7']);
+  });
+});
+
 test('the account and network limits in the README apply independently', async () => {
   const example = readmeBlocks().find(({ section }) => section === 'Combining account and network limits');
   assert.ok(example);
@@ -297,6 +406,8 @@ test('each README block imports exactly what its code uses', () => {
   for (const { section, imports, code } of readmeBlocks()) {
     const own = importedNames(imports.join(''));
     for (const [name, identifier] of known) {
+      // a function the block declares itself
+      if (code.includes(`function ${identifier}(`)) continue;
       if (uses(code, identifier)) assert.ok(own.has(name), `the block under "${section}" uses ${identifier} without importing it`);
     }
     for (const [name, identifier] of own) assert.ok(uses(code, identifier), `the block under "${section}" imports ${name} but doesn't use it`);

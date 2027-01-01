@@ -5,10 +5,10 @@
 import { ADDRESS_CLASSES_DATE, classify } from './address-classes.js';
 import { CLOUDFLARE_DATE } from './data/cloudflare.js';
 import { ClientIpConfigError } from './errors.js';
-import type { CompiledChain, CompiledHop, SecretCheck } from './hop.js';
+import { activeSecret, type CompiledChain, type CompiledHop, type SecretCheck, untilEnforced } from './hop.js';
 import { allEnvRanges } from './internal/registry.js';
 import { parseIp } from './ip.js';
-import { bucketLines, proof, type Proof } from './never-checked.js';
+import { bucketLines, declaredLine, proof, type Proof } from './never-checked.js';
 
 interface Issue {
   readonly where: string;
@@ -87,17 +87,19 @@ function visitorLine(chain: CompiledChain): string {
 /** A secret as describe() names it: 'origin secret x-origin-auth from CF_ORIGIN_SECRET (enforced), which hop 1 (cloudflare) sets'. */
 function secretText(hop: CompiledHop, secret: SecretCheck): string {
   const source = secret.source === undefined ? '' : ` ${secret.source}`;
-  const mode = secret.enforce ? 'enforced' : "REPORT-ONLY, a failed check leaves any known answer declared";
+  const { variables } = secret;
+  const mode =
+    secret.mode() === 'enforced'
+      ? `enforced${variables === undefined ? '' : ` by ${variables.enforce}`}`
+      : `REPORT-ONLY${variables === undefined ? '' : ` until ${variables.enforce} is true`}, a failed check leaves any known answer declared`;
   return `origin secret ${secret.header}${source} (${mode}), which ${hop.where} sets`;
 }
 
 /** When the hop that vouches isn't hop 1: the proof reaches hop 1 through single-address `at`s. */
 const OUTWARD = ', and each hop out records the next at its single address';
 
-const DECLARED = "Every visitor address is 'declared', so clientIp() returns undefined and within() returns false.";
-
-function checkedLine(withPeer: Proof, withoutPeer: Proof): string {
-  if ('stop' in withPeer) return `never: ${withPeer.stop.why}. ${DECLARED}`;
+function checkedLine(chain: CompiledChain, withPeer: Proof, withoutPeer: Proof): string {
+  if ('stop' in withPeer) return `never: ${withPeer.stop.why}. ${declaredLine(chain)}`;
   const vouch = withPeer.vouch;
   switch (vouch.by) {
     case 'socket':
@@ -108,7 +110,7 @@ function checkedLine(withPeer: Proof, withoutPeer: Proof): string {
         : `by the platform: ${vouch.hop.where}'s first-use check passed ✓`;
     case 'secret': {
       const secret = vouch.hop.definition.secret!;
-      return `by a valid ${secretText(vouch.hop, secret)}${vouch.hop.index > 1 ? OUTWARD : ''}.${secret.enforce ? ' Without it: unknown.' : ''}`;
+      return `by a valid ${secretText(vouch.hop, secret)}${vouch.hop.index > 1 ? OUTWARD : ''}.${secret.mode() === 'enforced' ? ' Without it: unknown.' : ''}`;
     }
     case 'peer': {
       const { hop } = vouch;
@@ -120,15 +122,22 @@ function checkedLine(withPeer: Proof, withoutPeer: Proof): string {
   }
 }
 
-/** The secrets that don't vouch for hop 1. */
+/** The secrets that don't vouch for hop 1, those that are off included. */
 function secretLines(chain: CompiledChain, withPeer: Proof): string[] {
   const anchor = 'vouch' in withPeer && withPeer.vouch.by === 'secret' ? withPeer.vouch.hop : undefined;
   const lines: string[] = [];
   for (const hop of chain.hops) {
     const secret = hop.definition.secret;
     if (secret === undefined || hop === anchor) continue;
-    lines.push(`${secretText(hop, secret)}.${secret.enforce ? ' Without it: unknown.' : ''}`);
+    if (secret.mode() === 'off') {
+      const { value, enforce } = secret.variables!;
+      lines.push(`origin secret ${secret.header} from ${value} is OFF, since no value is set, so the header isn't checked. Set ${value}, then ${enforce} to true to enforce it.`);
+      continue;
+    }
+    lines.push(`${secretText(hop, secret)}.${secret.mode() === 'enforced' ? ' Without it: unknown.' : ''}`);
   }
+  const hidden = chain.hops.map((hop) => hop.definition.secret?.variables?.hidden).find((why) => why !== undefined);
+  if (hidden !== undefined) lines.push(`${hidden}.`);
   return lines;
 }
 
@@ -136,7 +145,8 @@ function internalLines(chain: CompiledChain): string[] {
   const group = chain.group;
   if (group === undefined || group.definition.at.kind !== 'ranges') return [];
   const outermost = chain.hops[0]!;
-  const witnesses = [...(outermost.definition.secret === undefined ? [] : [outermost.definition.secret.header]), ...(outermost.definition.witnesses ?? [])];
+  const secret = activeSecret(outermost);
+  const witnesses = [...(secret === undefined ? [] : [secret.header]), ...(outermost.definition.witnesses ?? [])];
   const unless =
     witnesses.length === 0
       ? `, and nothing could show it passed ${outermost.where} (an origin secret there would)`
@@ -245,6 +255,7 @@ export function describe(chain: CompiledChain): string {
   if (issues.length > 0) throw new ClientIpConfigError(issues, 'describe()');
 
   const n = chain.hops.length;
+  const ends = untilEnforced(chain);
   const withPeer = proof(chain, true);
   const withoutPeer = proof(chain, false);
   const head =
@@ -257,8 +268,12 @@ export function describe(chain: CompiledChain): string {
     `@kldzj/client-ip: ${head}`,
     ...(n === 0 ? [] : hopLines(chain)),
     ...section('visitor', [visitorLine(chain)]),
-    ...section('checked', [checkedLine(withPeer, withoutPeer)]),
+    ...section('checked', [checkedLine(chain, withPeer, withoutPeer)]),
     ...section('secret', secretLines(chain, withPeer)),
+    ...section(
+      'declared',
+      ends === undefined ? [] : [`accepted by clientIp() until ${ends} is true (untilEnforced). Whoever reaches the app past the proxy can choose the address.`],
+    ),
     ...section('internal', internalLines(chain)),
     ...section('assumes', assumeLines(chain)),
     ...section('guard', chain.cloudflare ? [] : ["no Cloudflare hop: a request with cf-connecting-ip, cf-ray or cf-worker, or answered from Cloudflare's ranges, is unknown 'edge-address'."]),

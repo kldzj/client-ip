@@ -34,7 +34,8 @@ export function fakeSecret(header: string, options: { enforce?: boolean; unset?:
   const value = options.value ?? SECRET;
   return {
     header,
-    enforce: options.enforce ?? true,
+    mode: () => (options.enforce === false ? 'report-only' : 'enforced'),
+    enforce: options.enforce !== false,
     failures,
     problems: () => options.problems ?? [],
     ready: () => options.unset,

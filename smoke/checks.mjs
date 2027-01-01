@@ -28,7 +28,7 @@ export function run(modules, expectedEnv) {
 
   same(
     Object.keys(main).sort(),
-    ['ClientIpConfigError', 'ClientIpWarning', 'caddy', 'cloudflare', 'cloudflareTunnel', 'createClientIp', 'fromEnv', 'ipRanges', 'proxies', 'proxy', 'proxyProtocolPeer', 'rangesFromEnv', 'rateLimitKey', 'traefik'],
+    ['ClientIpConfigError', 'ClientIpWarning', 'caddy', 'cloudflare', 'cloudflareTunnel', 'createClientIp', 'fromEnv', 'ipRanges', 'originSecretFromEnv', 'proxies', 'proxy', 'proxyProtocolPeer', 'rangesFromEnv', 'rateLimitKey', 'traefik'],
     'the main entry exports',
   );
   same(
@@ -183,6 +183,31 @@ export function run(modules, expectedEnv) {
 
   same(env.readEnv('KLDZJ_CLIENT_IP_SMOKE'), expectedEnv, 'the environment variable KLDZJ_CLIENT_IP_SMOKE');
   same(env.readEnv('KLDZJ_CLIENT_IP_SMOKE_UNSET'), undefined, 'an unset environment variable');
+  // 'yes' is too short for a secret, and a variable that can't be read is an error of its own, never "off"
+  const switched = createClientIp({
+    chain: [cloudflare({ originSecret: main.originSecretFromEnv({ header: 'x-origin-auth', value: 'KLDZJ_CLIENT_IP_SMOKE', enforce: 'KLDZJ_CLIENT_IP_SMOKE_UNSET' }) })],
+    onWarning: false,
+  });
+  let unfit;
+  try {
+    switched.describe();
+  } catch (e) {
+    unfit = e;
+  }
+  const why = expectedEnv === 'yes' ? 'KLDZJ_CLIENT_IP_SMOKE is shorter' : "can't be read in this process";
+  check(unfit instanceof ClientIpConfigError && unfit.issues[0].message.includes(why), `originSecretFromEnv() in error says "${why}"`);
+  same(switched.refuses(new Headers()), true, 'refuses() with variables in error');
+  if (expectedEnv === 'yes') {
+    const off = createClientIp({
+      chain: [cloudflare({ originSecret: main.originSecretFromEnv({ header: 'x-origin-auth', value: 'KLDZJ_CLIENT_IP_SMOKE_UNSET', enforce: 'KLDZJ_CLIENT_IP_SMOKE_RANGES' }) })],
+      untilEnforced: 'accept-declared',
+      onWarning: false,
+    });
+    const visit = new Headers({ 'cf-connecting-ip': '198.51.100.7' });
+    // on Workers only a switch on false means off
+    const workers = typeof globalThis.WebSocketPair === 'function';
+    same([off.refuses(visit), off(visit) ?? null, off.bucket(visit)], workers ? [true, null, 'unknown:secret-unset'] : [false, '198.51.100.7', 'declared:198.51.100.7'], 'an origin secret without variables');
+  }
   checked.push('env');
 
   return checked;

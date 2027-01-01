@@ -4,6 +4,32 @@ All notable changes to this package are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the package uses
 [Semantic Versioning](https://semver.org/).
 
+## 1.0.0-rc.1 — 2027-01-01
+
+Changes since 1.0.0-rc.0.
+
+### Added
+
+- [`originSecretFromEnv({ header, value, enforce })`](https://github.com/kldzj/client-ip#rolling-out-the-secret) takes
+  the origin secret and its switch from environment variables. The same build goes from off to report-only to enforced
+  as you set them. Variables that don't fit together are an error. On Cloudflare Workers, the check is off only with the
+  switch on `false`.
+- [`clientIp.refuses(request)`](https://github.com/kldzj/client-ip#the-instance) is true when an enforced origin secret
+  is missing or wrong, whatever else is wrong with the request. This includes internal requests through a `proxies()`
+  group.
+- [`untilEnforced: 'accept-declared'`](https://github.com/kldzj/client-ip#createclientipoptions) lets `clientIp()`
+  return declared addresses until the secret is enforced.
+- The README shows what the first and the last `X-Forwarded-For` entry give you for a forged header, and when `req.ip`
+  or a platform's header [is enough](https://github.com/kldzj/client-ip#when-reqip-is-enough). It links to three
+  [example apps](https://github.com/kldzj/client-ip/tree/main/examples) for Next.js, Hono and the PROXY protocol.
+
+### Changed
+
+- The `originSecret` option of a hop has the type `OriginSecret | EnvOriginSecret`. If you derived the type with
+  `Parameters<typeof cloudflare>` and read its `.header`, use `OriginSecret` by name.
+- `createClientIp()` refuses a hop with an origin secret that 1.0.0-rc.0 made. Install one version of the package.
+- Messages from `fromEnv()` hide a variable's name if it looks like the secret itself.
+
 ## 1.0.0-rc.0 — 2026-12-29
 
 ### Added

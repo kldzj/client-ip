@@ -5,7 +5,7 @@
 // what it imports from the namespace that stands for that module, just before its region.
 import assert from 'node:assert/strict';
 import { createHash, timingSafeEqual } from 'node:crypto';
-import { createServer } from 'node:http';
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { test } from 'node:test';
 import {
   ClientIpConfigError,
@@ -13,6 +13,7 @@ import {
   createClientIp,
   fromEnv,
   ipRanges,
+  originSecretFromEnv,
   proxy,
   proxyProtocolPeer,
   rangesFromEnv,
@@ -24,6 +25,7 @@ import { attach, proxyHeader } from '@kldzj/proxy-protocol';
 
 // What the blocks take from the text around them.
 declare function startApp(): void;
+declare function saveUpload(request: Request): Promise<void>;
 declare function cleanUp(): Promise<void>;
 declare const limiter: { consume(key: string): Promise<unknown> };
 declare function getVerifiedSession(request: Request): Promise<{ user: { id: string } } | null>;
@@ -81,6 +83,48 @@ export function proxyProtocolServer(): void {
   attach(server, { from: ['192.0.2.10'], overrideRemote: false });
   server.listen(8080, '0.0.0.0');
   // #endregion
+}
+
+export namespace rolloutModule {
+  // #region README: Rolling out the secret
+  // lib/client-ip.ts
+
+  export const clientIp = createClientIp({
+    chain: [
+      cloudflare({
+        originSecret: originSecretFromEnv({
+          header: 'x-origin-auth',
+          value: ['CF_ORIGIN_SECRET', 'CF_ORIGIN_SECRET_NEXT'],
+          enforce: 'CF_ORIGIN_ENFORCE',
+        }),
+      }),
+      traefik(),
+    ],
+    untilEnforced: 'accept-declared',
+  });
+  // #endregion
+}
+
+export function rolloutGuard(request: Request): Response | undefined {
+  const { clientIp } = rolloutModule;
+  // #region README: Rolling out the secret
+  if (clientIp.refuses(request)) return new Response('Forbidden', { status: 403 });
+  const visitor = clientIp(request);
+  // #endregion
+  void visitor;
+  return undefined;
+}
+
+export function rolloutNodeGuard(req: IncomingMessage, res: ServerResponse): void {
+  const { clientIp } = rolloutModule;
+  // #region README: Rolling out the secret
+  if (clientIp.refuses(req)) {
+    res.writeHead(403).end('Forbidden');
+    return;
+  }
+  const visitor = clientIp(req);
+  // #endregion
+  res.end(visitor);
 }
 
 export function cloudflareInFront(): void {
@@ -187,6 +231,37 @@ export namespace nextProductionModule {
   // #endregion
 }
 
+export namespace nextProxy {
+  const { clientIp } = nextProductionModule;
+  // #region README: App Router behind Cloudflare and Traefik
+  // proxy.ts
+
+  // called without passing Cloudflare, and open to anyone who can reach the app
+  const exempt = new Set(['/api/health']);
+
+  export function proxy(request: Request) {
+    if (exempt.has(new URL(request.url).pathname)) return;
+    if (clientIp.refuses(request)) return new Response('Forbidden', { status: 403 });
+  }
+
+  export const config = { matcher: ['/((?!_next/static/).*)'] };
+  // #endregion
+}
+
+export namespace nextUpload {
+  const { clientIp } = nextProductionModule;
+  // #region README: App Router behind Cloudflare and Traefik
+  // app/api/upload/route.ts
+
+  export async function POST(request: Request) {
+    // proxy.ts doesn't run here
+    if (clientIp.refuses(request)) return new Response('Forbidden', { status: 403 });
+    await saveUpload(request);
+    return new Response(null, { status: 204 });
+  }
+  // #endregion
+}
+
 export namespace cronRoute {
   // #region README: In-cluster calls
   // app/api/cron/cleanup/route.ts
@@ -245,12 +320,12 @@ export namespace declaredAddressModule {
 export async function report(request: Request) {
   const { clientIp } = nextProductionModule;
   // #region README: Combining account and network limits
-  const visitor = clientIp(request);
-  const network = `report:network:${clientIp.bucket(request)}`;
+  const result = clientIp.explain(request);
+  const network = `report:network:${result.bucket}`;
 
   const session = await getVerifiedSession(request);
   if (!session) return new Response(null, { status: 401 });
-  if (!visitor) return new Response(null, { status: 403 });
+  if (result.kind !== 'known' || !result.usable) return new Response(null, { status: 403 });
 
   const account = `report:account:${session.user.id}`;
   if (!(await accountLimit.allow(account)) || !(await networkLimit.allow(network))) {

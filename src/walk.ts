@@ -8,6 +8,7 @@
 //    secret is vouched for by its secret alone. Any other hop is vouched for when its address came from the peer or
 //    from a vouched-for hop inside it, and is inside an `at` that anchors. A group, 'unchecked', a wide range or a
 //    range an edge's customers share stops that proof. Only a vouched-for hop 1 can make the answer 'checked'.
+//    A secret that is off counts as none, here and in every other step.
 // 4. Secrets, unless the request started inside a group. A failed enforced secret outranks a failing record. A failed
 //    report-only one makes the answer 'declared'.
 // 5. The edge guard's check of the answer ('edge-address').
@@ -17,6 +18,7 @@
 import { classify } from './address-classes.js';
 import { forwardedCursor } from './forwarded.js';
 import {
+  activeSecret,
   type CompiledChain,
   type CompiledHop,
   type Cursor,
@@ -31,12 +33,13 @@ import {
   type Reading,
   type ReadContext,
   shownAddress,
+  untilEnforced,
 } from './hop.js';
 import type { EdgeGuard, GuardContext } from './edge-guard.js';
 import { isSimulated } from './internal/registry.js';
 import { type ParsedIp, parseIp } from './ip.js';
 import { listCursor, readSingle } from './list.js';
-import type { RequestShapeKey } from './never-checked.js';
+import { neverChecked, type RequestShapeKey } from './never-checked.js';
 import { type Peer, type ReadRequest, readRequest } from './request.js';
 import type { WarningEvent, Warnings } from './warnings.js';
 
@@ -45,10 +48,11 @@ export interface Instance {
   readonly chain: CompiledChain;
   readonly warnings: Warnings;
   readonly guard: EdgeGuard | undefined;
-  readonly neverChecked: ((shape: RequestShapeKey, warn: (event: WarningEvent) => void) => void) | undefined;
+  /** Judged at the first request, since it depends on the secrets' modes. */
+  neverChecked: ((shape: RequestShapeKey, warn: (event: WarningEvent) => void) => void) | undefined;
   /** Gives a warning with the chain's label as its scope, where the code takes one. */
   readonly warn: (event: WarningEvent) => void;
-  /** Whether the hops' firstUse hooks have run. */
+  /** Whether `neverChecked` is set and the hops' firstUse hooks have run. */
   used: boolean;
   /** The request shapes never-checked has been asked about: 1 'peer', 2 'no-peer'. */
   shapes: number;
@@ -117,6 +121,8 @@ export interface Evaluated {
   readonly outcome: Outcome;
   readonly trace: Trace;
   readonly request: ReadRequest | undefined;
+  /** Whether reading the request threw. */
+  readonly threw: boolean;
 }
 
 /** Reads `raw` (a request, with `options`' peer) through the instance's chain. Never throws. */
@@ -124,14 +130,38 @@ export function evaluate(instance: Instance, raw: unknown, options: unknown, tra
   const trace = tracing ? new Trace(true) : OFF;
   let outcome: Outcome;
   let request: ReadRequest | undefined;
+  let threw = false;
   try {
     request = readRequest(raw, options);
     outcome = request === undefined ? NOT_A_REQUEST : run(instance, request, raw, trace);
   } catch (error) {
+    threw = true;
     outcome = { kind: 'unknown', failure: failure('missing', `reading the request failed (${errorName(error)}), so it has no answer`) };
   }
   report(instance, outcome, request);
-  return { outcome, trace, request };
+  return { outcome, trace, request, threw };
+}
+
+/** Whether the bare call returns a declared answer: untilEnforced is in effect, and a private address is accepted. */
+export function acceptedDeclared(outcome: KnownOutcome, chain: CompiledChain): boolean {
+  return outcome.trust === 'declared' && (!outcome.private || chain.privateVisitors) && untilEnforced(chain) !== undefined;
+}
+
+/**
+ * Whether an enforced secret refuses the request. It goes by the secrets and not by the outcome: step 1's and the edge
+ * guard's reasons outrank 'secret-failed', and a caller can claim an internal result. Fails closed.
+ */
+export function refused({ request, threw }: Evaluated, chain: CompiledChain): boolean {
+  try {
+    for (const hop of chain.hops) {
+      const secret = hop.definition.secret;
+      if (secret === undefined || secret.mode() !== 'enforced') continue;
+      if (threw || request === undefined || secret.ready() !== undefined || !secret.matches(request.header(secret.header))) return true;
+    }
+    return false;
+  } catch {
+    return true;
+  }
 }
 
 const NOT_A_REQUEST: UnknownOutcome = Object.freeze({
@@ -204,6 +234,7 @@ function run(instance: Instance, request: ReadRequest, raw: unknown, trace: Trac
   const walk = new Walk(instance, request, raw, trace);
   if (!instance.used) {
     instance.used = true;
+    instance.neverChecked = neverChecked(chain);
     for (const hop of chain.hops) hop.definition.firstUse?.(walk.context(hop));
   }
 
@@ -234,7 +265,7 @@ function run(instance: Instance, request: ReadRequest, raw: unknown, trace: Trac
 
   // the secrets, read once: a header read and a constant-time compare each
   for (const hop of chain.hops) {
-    const secret = hop.definition.secret;
+    const secret = activeSecret(hop);
     if (secret === undefined) continue;
     const value = request.header(secret.header);
     walk.secrets[hop.index - 1] = secret.matches(value) ? 'valid' : value === undefined ? 'absent' : 'invalid';
@@ -248,9 +279,10 @@ function run(instance: Instance, request: ReadRequest, raw: unknown, trace: Trac
   if (walked.kind !== 'internal') {
     let enforced: CompiledHop | undefined;
     for (const hop of chain.hops) {
-      const secret = hop.definition.secret;
+      const secret = activeSecret(hop);
       const state = walk.secrets[hop.index - 1];
       if (secret === undefined || state === 'valid') continue;
+      const enforce = secret.mode() === 'enforced';
       const reached = walk.reached.get(hop.index);
       const signedHook = hop.definition.signed;
       const signed = signedHook === undefined ? true : signedHook({ ...walk.context(hop), own: reached === undefined ? undefined : { ...reached.own, inside: reached.inside } });
@@ -260,11 +292,11 @@ function run(instance: Instance, request: ReadRequest, raw: unknown, trace: Trac
         cfWorker: request.header('cf-worker'),
         where: hop.where,
         scope: chain.label,
-        enforce: secret.enforce,
+        enforce,
         warn: instance.warn,
       });
-      trace.add(hop.index, `origin secret ${secret.header} ${state} ✗${secret.enforce ? '' : ' (report-only)'}`);
-      if (secret.enforce) enforced ??= hop;
+      trace.add(hop.index, `origin secret ${secret.header} ${state} ✗${enforce ? '' : ' (report-only)'}`);
+      if (enforce) enforced ??= hop;
       else unverified = unverified === undefined ? hop.where : `${unverified}, ${hop.where}`;
     }
     if (enforced !== undefined) return { kind: 'unknown', failure: secretFailed(enforced, walk.secrets[enforced.index - 1] === 'absent') };
@@ -361,7 +393,7 @@ function stepOne(walk: Walk, peer: Peer | undefined): Failure | undefined {
     }
   }
   for (const hop of hops) {
-    const secret = hop.definition.secret;
+    const secret = activeSecret(hop);
     if (secret === undefined) continue;
     const problem = secret.ready();
     if (problem !== undefined) return failure('secret-unset', `${hop.where}: ${problem}`);
@@ -488,6 +520,7 @@ function walkRecords(walk: Walk, peer: Peer | undefined): Walked {
   for (; j >= 0; j--) {
     const hop = hops[j]!;
     const definition = hop.definition;
+    const secret = activeSecret(hop);
     let passed = false;
     let kept = false;
     let memo: unknown;
@@ -506,7 +539,7 @@ function walkRecords(walk: Walk, peer: Peer | undefined): Walked {
       const address = own.address.text;
       trace.add(hop.index, () =>
         inside
-          ? `its address ${address} (${own!.source}) ∈ ${at.label} ✓ ${definition.secret === undefined && at.anchors && inner && passed ? 'anchors' : 'consistent'}`
+          ? `its address ${address} (${own!.source}) ∈ ${at.label} ✓ ${secret === undefined && at.anchors && inner && passed ? 'anchors' : 'consistent'}`
           : `its address ${address} (${own!.source}) ∉ ${at.label}, kept`,
       );
     } else if (own !== undefined) {
@@ -517,11 +550,11 @@ function walkRecords(walk: Walk, peer: Peer | undefined): Walked {
     let vouched: boolean;
     let anchor: Anchor | undefined;
     let by: string | undefined;
-    if (definition.secret !== undefined) {
+    if (secret !== undefined) {
       vouched = walk.secrets[j] === 'valid';
       anchor = 'secret';
       by = hop.where;
-      if (vouched) trace.add(hop.index, `origin secret ${definition.secret.header} valid ✓`);
+      if (vouched) trace.add(hop.index, `origin secret ${secret.header} valid ✓`);
     } else {
       vouched = inner && passed && (at.kind === 'unix' || (at.kind === 'ranges' && at.anchors));
       anchor = innerAnchor;
@@ -675,7 +708,8 @@ function ranOut(walk: Walk, group: CompiledHop, taken: readonly { ip: ParsedIp; 
   }
   const outermost = chain.hops[0]!;
   const present = (outermost.definition.witnesses ?? []).filter((name) => walk.request.header(name) !== undefined);
-  if (outermost.definition.secret !== undefined && walk.secrets[0] !== 'absent') present.push(outermost.definition.secret.header);
+  const secret = activeSecret(outermost);
+  if (secret !== undefined && walk.secrets[0] !== 'absent') present.push(secret.header);
   if (present.length > 0) {
     return {
       kind: 'failure',

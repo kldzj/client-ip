@@ -12,6 +12,7 @@ import {
   type HopName,
   type HopSpec,
   hopDefinition,
+  otherVersion,
   quote,
   shownOption,
 } from './hop.js';
@@ -27,9 +28,9 @@ import { onWarningProblem } from './warnings.js';
 /** The most hops a chain has. */
 const MAX_HOPS = 16;
 
-const OPTIONS = ['chain', 'ipv6Prefix', 'declaredBuckets', 'privateVisitors', 'onWarning'];
+const OPTIONS = ['chain', 'ipv6Prefix', 'declaredBuckets', 'untilEnforced', 'privateVisitors', 'onWarning'];
 
-type Settings = Pick<CompiledChain, 'ipv6Prefix' | 'declaredBuckets' | 'privateVisitors'>;
+type Settings = Pick<CompiledChain, 'ipv6Prefix' | 'declaredBuckets' | 'untilEnforced' | 'privateVisitors'>;
 
 /** What each name in a chain stands for: the hop function called without options. */
 const NAMED: Readonly<Record<HopName, () => HopSpec>> = {
@@ -161,6 +162,9 @@ export function compileOptions(options: unknown): Compiled {
   if (declaredBuckets !== 'peer' && declaredBuckets !== 'address') {
     issues.push({ where: 'declaredBuckets', message: `must be 'peer' or 'address', received ${shownOption(declaredBuckets)}.` });
   }
+  if (record.untilEnforced !== undefined && record.untilEnforced !== 'accept-declared') {
+    issues.push({ where: 'untilEnforced', message: `must be 'accept-declared' or left out, not ${shownOption(record.untilEnforced)}.` });
+  }
   if (record.privateVisitors !== undefined && typeof record.privateVisitors !== 'boolean') {
     issues.push({ where: 'privateVisitors', message: `must be true or false, not ${shownOption(record.privateVisitors)}.` });
   }
@@ -173,6 +177,7 @@ export function compileOptions(options: unknown): Compiled {
   const settings: Settings = {
     ipv6Prefix: prefixProblem === undefined ? (ipv6Prefix as number) : DEFAULT_IPV6_PREFIX,
     declaredBuckets: declaredBuckets === 'address' ? 'address' : 'peer',
+    untilEnforced: record.untilEnforced === 'accept-declared',
     privateVisitors: record.privateVisitors === true,
   };
   let hops: CompiledHop[] = [];
@@ -198,6 +203,8 @@ export function compileOptions(options: unknown): Compiled {
     reads = built.reads;
     issues.push(...rules(built.hops, reads, settings).filter((issue) => !placeholders.has(issue.where)));
     hops = built.hops;
+    // a hop that is itself wrong may be the one with the secret, and its own issue says what to fix
+    if (settings.untilEnforced && placeholders.size === 0 && hops.every((hop) => hop.definition.issues === undefined && otherVersion(hop.definition.secret, '') === undefined)) issues.push(...untilEnforcedIssues(hops));
   }
   if (issues.length > 0) throw new ClientIpConfigError(ordered(issues), 'the chain');
 
@@ -213,6 +220,20 @@ export function compileOptions(options: unknown): Compiled {
     ...settings,
   });
   return { chain, onWarning: record.onWarning as Compiled['onWarning'] };
+}
+
+/** untilEnforced needs one switch that ends it. */
+function untilEnforcedIssues(hops: readonly CompiledHop[]): Issue[] {
+  const secrets = hops.filter((hop) => hop.definition.secret !== undefined);
+  const [first] = secrets;
+  if (secrets.length === 1 && first!.definition.secret!.variables !== undefined) return [];
+  const why =
+    first === undefined
+      ? 'no hop has one'
+      : secrets.length === 1
+        ? `${first.where}'s is given another way, so nothing in the environment would end it`
+        : `${secrets.map((hop) => hop.where).join(' and ')} have one each, so it is unclear which would end it`;
+  return [{ where: 'untilEnforced', message: `needs a chain with exactly one origin secret, from originSecretFromEnv(): ${why}.` }];
 }
 
 /** The issues in the order the chain has them: the options first, then hop by hop, each hop's in the order found. */
@@ -365,9 +386,14 @@ function rules(hops: readonly CompiledHop[], reads: ReadonlySet<string>, setting
   for (const hop of hops) {
     const secret = hop.definition.secret;
     if (secret === undefined) continue;
+    const other = otherVersion(secret, 'createClientIp()');
+    if (other !== undefined) {
+      add(hop, other);
+      continue;
+    }
     for (const message of secret.problems({ reads, cloudflare: hop.definition.cloudflare === true })) add(hop, message);
-    const other = secretHeaders.get(secret.header);
-    if (other !== undefined) add(hop, `sets the origin secret header ${secret.header}, which ${other.where} sets too: the inner hop overwrites the outer one's value. Give each its own header.`);
+    const twin = secretHeaders.get(secret.header);
+    if (twin !== undefined) add(hop, `sets the origin secret header ${secret.header}, which ${twin.where} sets too: the inner hop overwrites the outer one's value. Give each its own header.`);
     else secretHeaders.set(secret.header, hop);
   }
 

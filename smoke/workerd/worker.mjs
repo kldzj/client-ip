@@ -9,6 +9,8 @@ import * as registry from './node_modules/@kldzj/client-ip/dist/esm/internal/reg
 export default {
   async fetch(_request, bindings) {
     try {
+      // one variable that code sets doesn't make the bindings readable
+      if (bindings.PROCESS_ENV_EXTRA !== undefined) globalThis.process.env.PROCESS_ENV_EXTRA = bindings.PROCESS_ENV_EXTRA;
       const checked = run({ main, testing, env, registry }, bindings.EXPECT_ENV === 'yes' ? 'yes' : undefined);
       return Response.json({ ok: true, checked, process: typeof globalThis.process });
     } catch (error) {

@@ -8,6 +8,7 @@ import {
   type At,
   compileAt,
   defineHop,
+  type EnvOriginSecret,
   failure,
   type HopContext,
   type HopDefinition,
@@ -310,7 +311,7 @@ const CLOUDFLARE_OPTIONS = ['originSecret', 'ranges'];
  * appends, when that entry is there. Only a valid `originSecret`, a header a Transform Rule sets, can anchor this hop,
  * since every customer shares Cloudflare's ranges. `ranges` adds global ranges to the shipped list.
  */
-export function cloudflare(options?: { originSecret?: OriginSecret; ranges?: RangeInput }): HopSpec {
+export function cloudflare(options?: { originSecret?: OriginSecret | EnvOriginSecret; ranges?: RangeInput }): HopSpec {
   const { given, issues } = optionsOf(options, CLOUDFLARE_OPTIONS, 'cloudflare()');
   const added = given.ranges === undefined ? { extra: [] } : extraRanges(given.ranges);
   if ('problems' in added) issues.push(...added.problems);
@@ -356,7 +357,7 @@ function tunnelStartup(context: StartupContext): readonly string[] {
  * Cloudflare's edge through cloudflared, always hop 1. `at` is cloudflared's address. This hop can't stand just outside
  * a group.
  */
-export function cloudflareTunnel(options?: { at?: At; originSecret?: OriginSecret }): HopSpec {
+export function cloudflareTunnel(options?: { at?: At; originSecret?: OriginSecret | EnvOriginSecret }): HopSpec {
   const { given, issues } = optionsOf(options, TUNNEL_OPTIONS, 'cloudflareTunnel()');
   const compiled = compileAt(given.at);
   if ('problems' in compiled) issues.push(...compiled.problems);

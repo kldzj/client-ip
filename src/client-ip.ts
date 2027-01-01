@@ -5,13 +5,12 @@ import { describe as describeChain } from './describe.js';
 import { edgeGuard } from './edge-guard.js';
 import type { ClientIpWarning } from './errors.js';
 import { type Explanation, explanation } from './explain.js';
-import type { CompiledChain, Hop } from './hop.js';
-import { neverChecked } from './never-checked.js';
+import { type CompiledChain, declaredBuckets, type Hop } from './hop.js';
 import { type EnvRanges, type IpRanges, isEnvRanges, isIpRanges, lookupEnvRanges, matcherOf } from './ranges.js';
 import { keyOf, peerKey } from './rate-limit-key.js';
 import type { PeerOption, RequestLike } from './request.js';
 import { compileOptions } from './startup.js';
-import { evaluate, type Evaluated, type Instance, type Outcome } from './walk.js';
+import { acceptedDeclared, evaluate, type Evaluated, type Instance, type Outcome, refused } from './walk.js';
 import { createWarnings, type WarningEvent } from './warnings.js';
 
 export interface ClientIpOptions {
@@ -24,6 +23,12 @@ export interface ClientIpOptions {
    * visitor key gets its own bucket. A caller who can bypass the proxy can then choose a fresh bucket on each request.
    */
   declaredBuckets?: 'peer' | 'address';
+  /**
+   * For an app that already has traffic. Until originSecretFromEnv()'s switch enforces the chain's only origin secret,
+   * clientIp() also returns declared addresses and bucket() counts as with declaredBuckets: 'address'. Whoever reaches
+   * the app past the proxy can choose the address during that time. within() stays strict. No effect once enforced.
+   */
+  untilEnforced?: 'accept-declared';
   /** Accept private, loopback, link-local and CGNAT answers (LAN/VPN). */
   privateVisitors?: boolean;
   /** A function that gets each warning, or false for none. Default console.warn. */
@@ -34,16 +39,32 @@ export interface ClientIp {
   /**
    * The visitor's address when it is usable: 'checked', and not private, loopback, link-local or CGNAT unless
    * privateVisitors or a 'next-dev' loopback answer. Canonical (RFC 5952; IPv4-mapped as IPv4). Never throws.
+   *
+   * With untilEnforced: 'accept-declared' it also returns 'declared' addresses, under the same rule for private ones,
+   * until the origin secret is enforced.
    */
   (request: RequestLike, options?: PeerOption): string | undefined;
   /**
    * For rate limits. Checked answers use the visitor key. Declared answers use 'peer:<key>' or 'declared' by default,
    * or 'declared:<key>' with declaredBuckets: 'address'. Failed report-only checks use 'unverified:peer:<key>' or
    * 'unverified', or 'unverified:<key>' in address mode. Other outcomes use 'internal' or 'unknown:<reason>'.
+   * untilEnforced uses address mode until the origin secret is enforced.
    */
   bucket(request: RequestLike, options?: PeerOption): string;
-  /** For allowlists: true only for an answer the bare call returns, inside the ranges. */
+  /**
+   * For allowlists: true only for a checked address the bare call returns, inside the ranges. Declared addresses never
+   * count, also while untilEnforced lets the bare call return them.
+   */
   within(request: RequestLike, ranges: IpRanges | EnvRanges, options?: PeerOption): boolean;
+  /**
+   * True when an enforced origin secret is missing or wrong on this request, whatever else is wrong with it, or when
+   * the variables of originSecretFromEnv() are in error. Answer such a request with 403. A secret that is report-only
+   * or off never refuses, and neither does a chain without one. With several secrets, one refusal is enough. An
+   * internal result is refused too, since a caller can claim one. Where every outside request passes a proxy that
+   * records it, let your own services in with `!clientIp.internal(request) && clientIp.refuses(request)`. A valid
+   * secret with broken address records isn't refused, and the address is undefined.
+   */
+  refuses(request: RequestLike, options?: PeerOption): boolean;
   /**
    * True for an internal result (chains with a group) or a checked 'next-dev' loopback answer. It doesn't authenticate
    * the caller.
@@ -97,7 +118,7 @@ function bucketOf({ outcome, request }: Evaluated, chain: CompiledChain, key?: s
   if (outcome.kind === 'internal') return 'internal';
   if (outcome.trust === 'checked') return key ?? keyOf(outcome.ip, chain.ipv6Prefix);
   const failed = outcome.unverified !== undefined;
-  if (chain.declaredBuckets === 'address') {
+  if (declaredBuckets(chain) === 'address') {
     return `${failed ? 'unverified' : 'declared'}:${key ?? keyOf(outcome.ip, chain.ipv6Prefix)}`;
   }
   const peer = request?.peer();
@@ -119,7 +140,7 @@ export function createClientIp(options: ClientIpOptions): ClientIp {
     chain,
     warnings,
     guard: edgeGuard(chain),
-    neverChecked: neverChecked(chain),
+    neverChecked: undefined,
     warn,
     used: false,
     shapes: 0,
@@ -128,7 +149,7 @@ export function createClientIp(options: ClientIpOptions): ClientIp {
 
   const clientIp = ((request: RequestLike, peer?: PeerOption): string | undefined => {
     const result = outcome(request, peer);
-    return result.kind === 'known' && result.usable ? result.ip.text : undefined;
+    return result.kind === 'known' && (result.usable || acceptedDeclared(result, chain)) ? result.ip.text : undefined;
   }) as ClientIp;
 
   clientIp.bucket = (request, peer) => bucketOf(evaluate(instance, request, peer, false), chain);
@@ -148,6 +169,8 @@ export function createClientIp(options: ClientIpOptions): ClientIp {
     }
     return false;
   };
+
+  clientIp.refuses = (request, peer) => refused(evaluate(instance, request, peer, false), chain);
 
   clientIp.internal = (request, peer) => {
     const result = outcome(request, peer);

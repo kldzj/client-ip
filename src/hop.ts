@@ -54,6 +54,15 @@ export interface OriginSecret {
   enforce?: boolean;
 }
 
+/**
+ * An origin secret and its switch in environment variables, made by originSecretFromEnv(). Opaque. It is a type alone:
+ * the private member makes TypeScript refuse a spread, which would lose the variables.
+ */
+export declare class EnvOriginSecret {
+  private constructor();
+  private readonly opaque: true;
+}
+
 declare const HOP_SPEC: unique symbol;
 /** A hop made by cloudflare(), traefik(), proxy() and the other hop functions. Opaque. */
 export interface HopSpec {
@@ -90,12 +99,29 @@ export type AtSpec =
       has(ip: ParsedIp): boolean;
     };
 
-/** What src/secret.ts makes of an OriginSecret: the per-request check and the startup check of its header. */
+/**
+ * What a failed check does. 'report-only' makes a known answer 'declared' and uses the 'unverified' buckets, and
+ * 'enforced' makes the answer 'secret-failed'. 'off', only from originSecretFromEnv(), treats the hop as one without a
+ * secret.
+ */
+export type SecretMode = 'off' | 'report-only' | 'enforced';
+
+/** What src/secret.ts makes of an originSecret option: the per-request check and the startup check of its header. */
 export interface SecretCheck {
   /** The header, lower-cased. */
   readonly header: string;
-  /** false for report-only, where known answers on failure use the 'unverified' buckets. */
+  /**
+   * The mode. For originSecretFromEnv() it reads the variables at first use and keeps the result, and variables that
+   * don't fit together count as 'enforced', so that they fail closed. Runs on every request, and not before the first.
+   */
+  mode(): SecretMode;
+  /** mode() === 'enforced', which is all that createClientIp() of 1.0.0-rc.0 reads. */
   readonly enforce: boolean;
+  /**
+   * The variables of originSecretFromEnv(), for messages, or undefined for a secret given another way. Its members read
+   * the environment, so not before the first use.
+   */
+  readonly variables?: SecretVariables;
   /**
    * The header's problems in this chain, as sentences. `reads` holds every header the chain reads, and `cloudflare`
    * marks a Cloudflare hop, whose secret a Transform Rule sets. A value given as a string is checked here too.
@@ -117,6 +143,15 @@ export interface SecretCheck {
   readonly source?: string;
   /** The value the hop sets, the first during a rotation, once ready() passed. Only simulate() calls it. */
   simulated?(): string | undefined;
+}
+
+/** A name that could be the secret itself is left out: 'value (name not shown, 43 characters)'. */
+export interface SecretVariables {
+  /** The secrets' names in a sentence, such as 'ORIGIN_SECRET and ORIGIN_SECRET_NEXT'. */
+  readonly value: string;
+  readonly enforce: string;
+  /** Why a name is left out, as a sentence without its full stop, when one is. */
+  readonly hidden: string | undefined;
 }
 
 export interface SecretFailure {
@@ -224,8 +259,35 @@ export interface CompiledChain {
   /** Every header the chain reads. */
   readonly reads: ReadonlySet<string>;
   readonly ipv6Prefix: number;
+  /** As configured. declaredBuckets() gives what applies now. */
   readonly declaredBuckets: 'peer' | 'address';
+  /** untilEnforced: 'accept-declared'. The chain then has exactly one secret, from originSecretFromEnv(). */
+  readonly untilEnforced: boolean;
   readonly privateVisitors: boolean;
+}
+
+/** The hop's secret, or undefined where it has none or the secret is off. Not before the first use, see mode(). */
+export function activeSecret(hop: CompiledHop): SecretCheck | undefined {
+  const { secret } = hop.definition;
+  return secret === undefined || secret.mode() === 'off' ? undefined : secret;
+}
+
+/** Why this version can't read a hop's secret that another version of the library made, for `called`, or undefined. */
+export function otherVersion(secret: SecretCheck | undefined, called: string): string | undefined {
+  if (secret === undefined || typeof secret.mode === 'function') return undefined;
+  return `was made by another version of @kldzj/client-ip than this ${called}, which can't read its origin secret. Install one version and import both from it.`;
+}
+
+/** The variable whose 'true' ends untilEnforced, while the option is in effect, or undefined. */
+export function untilEnforced(chain: CompiledChain): string | undefined {
+  if (!chain.untilEnforced) return undefined;
+  const secret = chain.hops.find((hop) => hop.definition.secret !== undefined)?.definition.secret;
+  return secret === undefined || secret.mode() === 'enforced' ? undefined : secret.variables?.enforce;
+}
+
+/** How declared answers are counted now. */
+export function declaredBuckets(chain: CompiledChain): 'peer' | 'address' {
+  return untilEnforced(chain) === undefined ? chain.declaredBuckets : 'address';
 }
 
 // ---- Contexts the hooks get ----

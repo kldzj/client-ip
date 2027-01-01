@@ -137,8 +137,8 @@ test("enforce: false (report-only): a known answer on failure shares 'unverified
   const valid = known(clientIp.explain(fetch({ 'x-real-ip': VISITOR, 'x-proxy-auth': SECRET })));
   assert.deepEqual([valid.trust, valid.anchor], ['checked', 'secret']);
   assert.equal(clientIp.bucket(fetch({ 'x-real-ip': VISITOR, 'x-proxy-auth': SECRET })), VISITOR);
-  assert.equal(checkOf({ header: 'x-proxy-auth', value: SECRET, enforce: false }).enforce, false);
-  assert.equal(checkOf({ header: 'x-proxy-auth', value: SECRET }).enforce, true);
+  assert.equal(checkOf({ header: 'x-proxy-auth', value: SECRET, enforce: false }).mode(), 'report-only');
+  assert.equal(checkOf({ header: 'x-proxy-auth', value: SECRET }).mode(), 'enforced');
 });
 
 test('enforce: false never softens an unset secret: it fails closed as secret-unset', () => {
@@ -408,7 +408,7 @@ test("source says how the value is given and how many values there are, for desc
 /** failed() with a context, collecting what it warns. */
 function failedWith(check: SecretCheck, context: Partial<SecretFailure>): WarningEvent[] {
   const events: WarningEvent[] = [];
-  check.failed({ signed: true, host: 'shop.example', cfWorker: undefined, where: 'hop 1 (cloudflare)', scope: '[cloudflare]', enforce: check.enforce, warn: (event) => events.push(event), ...context });
+  check.failed({ signed: true, host: 'shop.example', cfWorker: undefined, where: 'hop 1 (cloudflare)', scope: '[cloudflare]', enforce: check.mode() === 'enforced', warn: (event) => events.push(event), ...context });
   return events;
 }
 

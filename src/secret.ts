@@ -3,8 +3,20 @@
 // duplicate header line arrives comma-joined, so a value with a comma is invalid. The comparison is written by hand,
 // since Workers and the Edge runtime have no node:crypto.
 
-import { isHeaderName, type OriginSecret, quote, type Secret, type SecretCheck, type SecretFailure, shownOption } from './hop.js';
-import { readEnv } from './internal/env.js';
+import {
+  type EnvOriginSecret,
+  isHeaderName,
+  type OriginSecret,
+  quote,
+  type Secret,
+  type SecretCheck,
+  type SecretFailure,
+  type SecretMode,
+  type SecretVariables,
+  shownOption,
+  unknownKeys,
+} from './hop.js';
+import { lookupEnv, onWorkers, readEnv } from './internal/env.js';
 
 /** The shortest value accepted: 32 characters of base64url carry 192 bits. */
 const MIN_LENGTH = 32;
@@ -57,6 +69,229 @@ function isVariableName(name: unknown): name is string {
   return true;
 }
 
+// ---- originSecretFromEnv ----
+
+/** Where originSecretFromEnv() keeps its options on the object it returns, readable by every copy of the library. */
+const ORIGIN_SECRET_FROM_ENV = Symbol.for('@kldzj/client-ip originSecretFromEnv');
+
+/**
+ * An origin secret that the environment switches on, for a hop's `originSecret`. All variables are read once, at first
+ * use. An empty variable counts as unset.
+ *
+ * - Every secret unset, and the switch unset or `false`: off, as without `originSecret`. On Cloudflare Workers only
+ *   `false` means off, since `process.env` can lack the Worker's variables there.
+ * - Every secret set, and the switch unset or `false`: report-only, as with `enforce: false`.
+ * - Every secret set, and the switch `true`: enforced.
+ *
+ * Anything else is an error: only some of the secrets, a malformed one, another word in the switch, or a variable that
+ * can't be read, such as on Deno without --allow-env. Then describe() throws, every request is 'secret-unset' and
+ * clientIp.refuses() is true. Messages name the variables, never their values.
+ */
+export function originSecretFromEnv(options: {
+  /** The header the hop sets, as in OriginSecret. */
+  header: string;
+  /** The name of the secret's variable, or a list of names, each of whose values is accepted. */
+  value: string | readonly string[];
+  /** The name of the variable that switches enforcement on. */
+  enforce: string;
+}): EnvOriginSecret {
+  const given: unknown = options;
+  const copy = typeof given === 'object' && given !== null && !Array.isArray(given) ? { ...given } as Record<string, unknown> : given;
+  if (copy !== given && Array.isArray((copy as Record<string, unknown>).value)) {
+    (copy as Record<string, unknown>).value = Object.freeze([...((copy as Record<string, unknown>).value as unknown[])]);
+  }
+  const made = {};
+  // boxed, so that options of the wrong type are still recognised and reported with the chain's other problems
+  Object.defineProperty(made, ORIGIN_SECRET_FROM_ENV, { value: Object.freeze({ options: Object.freeze(copy) }), enumerable: false, writable: false, configurable: false });
+  return Object.freeze(made) as EnvOriginSecret;
+}
+
+/** The options of an object originSecretFromEnv() made, by any copy of the library, in a box, or undefined. */
+function envOptions(value: unknown): { readonly options: unknown } | undefined {
+  if (typeof value !== 'object' || value === null) return undefined;
+  try {
+    const box = (value as Record<symbol, unknown>)[ORIGIN_SECRET_FROM_ENV];
+    return typeof box === 'object' && box !== null ? (box as { readonly options: unknown }) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Whether `name` is a name originSecretFromEnv() takes: [A-Za-z_][A-Za-z0-9_]*, and no word a switch holds, which is
+ * what `enforce: process.env.NAME` gives.
+ */
+function isPlainName(name: unknown): name is string {
+  if (typeof name !== 'string' || name.length === 0 || name.length > 256 || isSwitchWord(name)) return false;
+  for (let i = 0; i < name.length; i++) {
+    const c = name.charCodeAt(i);
+    if (!isLetter(c) && c !== 0x5f && (i === 0 || !isDigit(c))) return false;
+  }
+  return true;
+}
+
+function isSwitchWord(text: string): boolean {
+  return ['true', 'false', 'yes', 'no', 'on', 'off', 'enabled', 'disabled'].includes(text.toLowerCase());
+}
+
+const isDigit = (c: number): boolean => c >= 0x30 && c <= 0x39;
+const isUpper = (c: number): boolean => c >= 0x41 && c <= 0x5a;
+const isLower = (c: number): boolean => c >= 0x61 && c <= 0x7a;
+const isLetter = (c: number): boolean => isUpper(c) || isLower(c);
+
+/**
+ * Whether text has the shape of a generated value: letters and digits mixed, or a run longer than any word. Text with
+ * hardly any digits is words if it has no five consonants in a row and its case changes rarely.
+ */
+function looksGenerated(text: string): boolean {
+  let run = 0;
+  let longest = 0;
+  let consonants = 0;
+  let mostConsonants = 0;
+  let digitChanges = 0;
+  let caseChanges = 0;
+  let humps = 0;
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    const before = i === 0 ? 0 : text.charCodeAt(i - 1);
+    run = isLetter(c) || isDigit(c) ? run + 1 : 0;
+    longest = Math.max(longest, run);
+    consonants = isLetter(c) && !'aeiouy'.includes(text.charAt(i).toLowerCase()) ? consonants + 1 : 0;
+    mostConsonants = Math.max(mostConsonants, consonants);
+    if ((isDigit(c) && isLetter(before)) || (isLetter(c) && isDigit(before))) digitChanges++;
+    if (isUpper(c) && isLower(before)) humps++;
+    if ((isUpper(c) && isLower(before)) || (isLower(c) && isUpper(before))) caseChanges++;
+  }
+  const mixed = text !== text.toLowerCase() && text !== text.toUpperCase();
+  const long = longest >= 24 || (text.length >= 16 && digitChanges + humps >= 6) || (text.length >= MIN_LENGTH && mixed);
+  const words = digitChanges <= (longest < 24 ? 3 : 1) && mostConsonants < 5 && caseChanges < text.length * 0.45;
+  return long && !words;
+}
+
+/** Whether text is more likely a secret than a variable's name, as in `value: process.env.ORIGIN_SECRET`. */
+function looksSecret(text: string): boolean {
+  if (looksGenerated(text)) return true;
+  return text.length >= MIN_LENGTH && !isVariableName(text);
+}
+
+/** A refused value as a message shows it. Text could be the secret itself, so only its length is shown. */
+function shownRefused(given: unknown): string {
+  if (typeof given !== 'string' || given === '' || isSwitchWord(given)) return shownOption(given);
+  return `text of ${given.length} characters${looksSecret(given) || given.length >= MIN_LENGTH ? ', which may be the secret itself' : ''}`;
+}
+
+/** Why text was refused that could still be a name, and what to use instead, as sentences to append. */
+function generatedAdvice(refused: readonly unknown[], separator: string): string {
+  if (!refused.some((given) => typeof given === 'string' && looksGenerated(given))) return '';
+  return ` Text looks generated with a long run without a separator or many changes between letters, digits and cases. For a name, use short words separated by ${separator}.`;
+}
+
+/** An option of a literal originSecret or fromEnv() as a message shows it: hidden only if it looks like a secret. */
+function shownGiven(given: unknown): string {
+  return typeof given === 'string' && looksSecret(given) ? shownRefused(given) : shownOption(given);
+}
+
+/** Whether a name can be shown before a variable of that name was found: names are upper-case by convention. */
+function isConventional(name: string): boolean {
+  return name === name.toUpperCase();
+}
+
+interface EnvNames {
+  readonly header: string;
+  readonly value: readonly string[];
+  readonly enforce: string;
+}
+
+/** The names originSecretFromEnv() was given, or the problems with them. */
+function envOriginSecret(given: unknown): EnvNames | { readonly problems: readonly string[] } {
+  const called = 'originSecretFromEnv()';
+  if (typeof given !== 'object' || given === null || Array.isArray(given)) {
+    return { problems: [`${called} takes { header, value, enforce }, such as { header: 'x-origin-auth', value: 'ORIGIN_SECRET', enforce: 'ORIGIN_SECRET_ENFORCE' }, not ${kindOf(given)}.`] };
+  }
+  const { header, value, enforce } = given as Record<string, unknown>;
+  const problems = unknownKeys(given, OPTIONS, called);
+  if (!isHeaderName(header) || looksGenerated(header)) problems.push(`${called}: header must be a header name, such as 'x-origin-auth', not ${shownRefused(header)}.${generatedAdvice([header], '-')}`);
+
+  const names: readonly unknown[] = Array.isArray(value) ? value : [value];
+  const refused = names.filter((name) => !isPlainName(name) || looksSecret(name));
+  const bad = names.length === 0 ? ['an empty array'] : refused.map(shownRefused);
+  if (bad.length > 0) problems.push(`${called}: value is the name of a variable, or a list of names, such as 'ORIGIN_SECRET', not ${bad.join(', ')}.${generatedAdvice(refused, '_')}`);
+  if (!isPlainName(enforce) || looksSecret(enforce)) {
+    problems.push(`${called}: enforce is the name of the variable that switches enforcement on, such as 'ORIGIN_SECRET_ENFORCE', not ${shownRefused(enforce)}.${generatedAdvice([enforce], '_')}`);
+  }
+  if (problems.length > 0) return { problems };
+
+  const all = [...names, enforce] as string[];
+  const twice = all.find((name, i) => all.indexOf(name) !== i);
+  if (twice !== undefined) return { problems: [`${called} names ${isConventional(twice) ? twice : 'one variable'} twice: each secret and the switch has a variable of its own.`] };
+  return { header: (header as string).toLowerCase(), value: names as readonly string[], enforce: enforce as string };
+}
+
+interface Switched {
+  readonly outcome: Resolved;
+  /** The variables as messages name them. */
+  readonly value: string;
+  readonly enforce: string;
+  /** Why a name isn't shown, as a sentence without its full stop, when one isn't. */
+  readonly hidden: string | undefined;
+}
+
+const HIDDEN_NAME = 'A name with lower-case letters is shown only if its variable is set, since it could be the secret itself';
+
+/** Reads the variables and decides the mode. Every problem is reported at once. */
+function resolveSwitched({ value: names, enforce }: EnvNames): Switched {
+  let hidden = false;
+  const read = (name: string, option: string) => {
+    const found = lookupEnv(name);
+    const value = found?.value ?? '';
+    const show = value !== '' || isConventional(name);
+    if (!show) hidden = true;
+    return { shown: show ? name : `${option} (name not shown, ${name.length} characters)`, value, readable: found !== undefined };
+  };
+  const given = names.map((name, i) => read(name, names.length === 1 ? 'value' : `value[${i}]`));
+  const switching = read(enforce, 'enforce');
+  const list = (variables: readonly { readonly shown: string }[]): string => listed(variables.map(({ shown }) => shown));
+  const are = (variables: readonly unknown[]): string => (variables.length === 1 ? 'is' : 'are');
+  const noun = (variables: readonly unknown[]): string => `the origin secret's ${variables.length === 1 ? 'variable' : 'variables'}`;
+  const word = switching.value;
+  const all = [...given, switching];
+  const unreadable = all.filter(({ readable }) => !readable);
+  const set = given.filter(({ value }) => value !== '');
+  const unset = given.filter(({ value, readable }) => value === '' && readable);
+
+  const problems: string[] = [];
+  const workersAdvice = `A Worker needs nodejs_compat and a compatibility date from 2025-04-01 for its variables in process.env. To leave the check off, set ${switching.shown} to false`;
+  if (unreadable.length > 0) {
+    const why =
+      typeof (globalThis as { Deno?: unknown }).Deno !== 'undefined'
+        ? 'Deno reads variables only with --allow-env'
+        : onWorkers()
+          ? workersAdvice
+          : 'This runtime has no process.env with text values';
+    problems.push(`${noun(unreadable)} ${list(unreadable)} can't be read in this process. ${why}`);
+  }
+  if (word !== '' && word !== 'true' && word !== 'false') problems.push(`${switching.shown} must be exactly true or false, or unset`);
+  for (const { shown, value } of set) {
+    const problem = valueProblem(value);
+    if (problem !== undefined) problems.push(`the origin secret's variable ${shown} ${problem}`);
+  }
+  if (set.length > 0 && unset.length > 0) {
+    problems.push(`${noun(unset)} ${list(unset)} ${are(unset)} not set, but ${list(set)} ${are(set)}. Set all of them or none`);
+  }
+  if (unset.length === given.length) {
+    if (word === 'true') problems.push(`${switching.shown} is true, but ${list(unset)} ${are(unset)} not set. Set the origin secret, or set ${switching.shown} to false`);
+    // unset looks the same as a binding missing from process.env, whatever else that holds
+    else if (word === '' && switching.readable && onWorkers()) problems.push(`${noun(all)} ${list(all)} can't be read in this process or are not set. ${workersAdvice}`);
+  }
+  const outcome: Resolved =
+    problems.length > 0
+      ? { problem: `${problems.join('. Also, ')}${hidden ? `. ${HIDDEN_NAME}` : ''}` }
+      : set.length === 0
+        ? { values: [], mode: 'off' }
+        : { values: Object.freeze(set.map(({ value }) => value)), mode: word === 'true' ? 'enforced' : 'report-only' };
+  return { outcome, value: list(given), enforce: switching.shown, hidden: hidden ? HIDDEN_NAME : undefined };
+}
+
 // ---- Values ----
 
 function isBase64Url(code: number): boolean {
@@ -84,8 +319,11 @@ function kindOf(value: unknown): string {
   return typeof value === 'object' ? 'an object' : `a ${typeof value}`;
 }
 
-/** A value as code or a function gave it: its values, or why the secret is unset; `missing` when no value was given. */
-type Resolved = { readonly values: readonly string[] } | { readonly problem: string; readonly missing?: true };
+/**
+ * A value as code, a function or the environment gave it: its values, or why the secret is unset; `missing` when no
+ * value was given. `mode` comes from originSecretFromEnv() only.
+ */
+type Resolved = { readonly values: readonly string[]; readonly mode?: SecretMode } | { readonly problem: string; readonly missing?: true };
 
 const UNSET_ADVICE = "Set it, or remove originSecret (every answer is then 'declared')";
 
@@ -136,7 +374,8 @@ function resolveEnv(names: readonly string[]): Resolved {
   }
   if (unset.length > 0) {
     const deno = typeof (globalThis as { Deno?: unknown }).Deno !== 'undefined' ? ' (Deno reads variables only with --allow-env)' : '';
-    const which = unset.length === 1 ? `variable ${unset[0]} is` : `variables ${listed(unset)} are`;
+    const shown = unset.map((name) => (looksSecret(name) ? `(name not shown, since its ${name.length} characters may be the secret itself)` : name));
+    const which = unset.length === 1 ? `variable ${shown[0]} is` : `variables ${listed(shown)} are`;
     const rotation = names.length > 1 ? ', and a rotation needs every variable it names' : '';
     return { problem: `the origin secret's ${which} not set in this process${deno}${rotation}. ${UNSET_ADVICE}` };
   }
@@ -252,6 +491,25 @@ const OPTIONS = ['header', 'value', 'enforce'];
  * or the problems with the option, as sentences, which the hop reports among its issues. Never throws for a bad option.
  */
 export function originSecretCheck(value: unknown, called: string): { readonly check: SecretCheck } | { readonly problems: readonly string[] } {
+  const box = envOptions(value);
+  if (box !== undefined) {
+    const names = envOriginSecret(box.options);
+    if ('problems' in names) return names;
+    let switched: Switched | undefined;
+    const resolve = (): Switched => (switched ??= resolveSwitched(names));
+    const variables: SecretVariables = Object.freeze({
+      get value() {
+        return resolve().value;
+      },
+      get enforce() {
+        return resolve().enforce;
+      },
+      get hidden() {
+        return resolve().hidden;
+      },
+    });
+    return { check: makeCheck(names.header, variables, () => resolve().outcome, () => `from ${variables.value}`, names.value.length) };
+  }
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
     return { problems: [`${called} takes originSecret as { header, value, enforce }, such as { header: 'x-origin-auth', value: fromEnv('ORIGIN_SECRET') }, not ${kindOf(value)}.`] };
   }
@@ -262,7 +520,7 @@ export function originSecretCheck(value: unknown, called: string): { readonly ch
   }
 
   let header: string | undefined;
-  if (!isHeaderName(option.header)) problems.push(`originSecret.header must be a header name, such as 'x-origin-auth', not ${shownOption(option.header)}.`);
+  if (!isHeaderName(option.header)) problems.push(`originSecret.header must be a header name, such as 'x-origin-auth', not ${shownGiven(option.header)}.`);
   else header = option.header.toLowerCase();
 
   if (option.enforce !== undefined && typeof option.enforce !== 'boolean') problems.push(`originSecret.enforce is true or false, not ${shownOption(option.enforce)}.`);
@@ -270,15 +528,15 @@ export function originSecretCheck(value: unknown, called: string): { readonly ch
 
   const shownHeader = header === undefined ? '' : ` for ${header}`;
   let given: () => Resolved;
-  let how: string;
+  let how: () => string;
   let count: number | undefined;
   const names = envNames(option.value);
   if (names !== undefined) {
     const bad = names.filter((name) => !isVariableName(name));
-    if (bad.length > 0) problems.push(`fromEnv() takes the names of environment variables, not ${bad.map(shownOption).join(', ')}.`);
+    if (bad.length > 0) problems.push(`fromEnv() takes the names of environment variables, not ${bad.map(shownGiven).join(', ')}.`);
     const variables = names as readonly string[];
     given = () => resolveEnv(variables);
-    how = `from ${listed(variables)}`;
+    how = () => `from ${listed(variables)}`;
     count = variables.length;
   } else if (typeof option.value === 'function') {
     const fn = option.value as () => unknown;
@@ -291,19 +549,19 @@ export function originSecretCheck(value: unknown, called: string): { readonly ch
       }
       return resolveGiven(result, `the value the function given as originSecret.value${shownHeader} returned`);
     };
-    how = 'from a function';
+    how = () => 'from a function';
   } else {
     const resolved = resolveGiven(option.value, `originSecret.value${shownHeader}`);
     // a string, or an array of strings, is checked now; a missing value is 'secret-unset' at first use, so that a build
     // without the variable still runs
     if ('problem' in resolved && resolved.missing !== true) problems.push(`${resolved.problem}.`);
     given = () => resolved;
-    how = 'given in code';
+    how = () => 'given in code';
     count = 'values' in resolved ? resolved.values.length : undefined;
   }
 
   if (problems.length > 0 || header === undefined) return { problems: Object.freeze(problems) };
-  return { check: makeCheck(header, enforce, given, how, count) };
+  return { check: makeCheck(header, enforce ? 'enforced' : 'report-only', given, how, count) };
 }
 
 /** Whether a value, or an array entry, is missing: undefined, null or ''. */
@@ -311,7 +569,8 @@ function isMissing(value: unknown): boolean {
   return value === undefined || value === null || value === '';
 }
 
-function makeCheck(header: string, enforce: boolean, given: () => Resolved, how: string, count: number | undefined): SecretCheck {
+/** `policy` is the mode, or the variables that decide it. */
+function makeCheck(header: string, policy: 'report-only' | 'enforced' | SecretVariables, given: () => Resolved, how: () => string, count: number | undefined): SecretCheck {
   let resolved: Resolved | undefined;
   let values: readonly string[] = [];
   /** Set by problems(), which createClientIp() runs before any request, for the wording of the warnings. */
@@ -326,7 +585,15 @@ function makeCheck(header: string, enforce: boolean, given: () => Resolved, how:
 
   const check: SecretCheck = {
     header,
-    enforce,
+    mode() {
+      if (typeof policy === 'string') return policy;
+      const outcome = resolve();
+      return ('values' in outcome ? outcome.mode : undefined) ?? 'enforced';
+    },
+    get enforce() {
+      return check.mode() === 'enforced';
+    },
+    ...(typeof policy === 'string' ? {} : { variables: policy }),
     problems(context) {
       cloudflare = context.cloudflare;
       const problem = secretHeaderProblem(header, context);
@@ -352,7 +619,8 @@ function makeCheck(header: string, enforce: boolean, given: () => Resolved, how:
     },
     get source() {
       const n = resolved !== undefined && 'values' in resolved ? resolved.values.length : count;
-      return n === undefined ? how : `${how}, ${n} ${n === 1 ? 'value' : 'values'}`;
+      // 0 values: switched off
+      return n === undefined || n === 0 ? how() : `${how()}, ${n} ${n === 1 ? 'value' : 'values'}`;
     },
   };
   return Object.freeze(check);

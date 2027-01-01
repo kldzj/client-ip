@@ -35,9 +35,10 @@ case "$runtime" in
     bun script.cjs yes
     ;;
   deno)
-    # without --allow-env the library must read nothing and not throw; with it, it reads the variable
+    # without --allow-env, or with --ignore-env, the library must read nothing and not throw; with it, it reads the variables
     deno run --no-prompt --no-lock --allow-net=127.0.0.1 script.mjs unset
-    deno run --no-prompt --no-lock --allow-net=127.0.0.1 --allow-env=KLDZJ_CLIENT_IP_SMOKE script.mjs yes
+    deno run --no-prompt --no-lock --allow-net=127.0.0.1 --ignore-env script.mjs unset
+    deno run --no-prompt --no-lock --allow-net=127.0.0.1 --allow-env=KLDZJ_CLIENT_IP_SMOKE,KLDZJ_CLIENT_IP_SMOKE_UNSET,KLDZJ_CLIENT_IP_SMOKE_RANGES script.mjs yes
     ;;
   workerd)
     if [ ! -d "$root/smoke/workerd/node_modules" ]; then

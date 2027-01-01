@@ -8,7 +8,7 @@
 // and proxyProtocol.insecure, which lets anyone claim any source.
 
 import { classify } from '../address-classes.js';
-import { type At, failure, type HopSpec, type NotRead, type OriginSecret, quote, type ReadContext, type Reading, type ReadResult, shownAddress } from '../hop.js';
+import { type At, type EnvOriginSecret, failure, type HopSpec, type NotRead, type OriginSecret, quote, type ReadContext, type Reading, type ReadResult, shownAddress } from '../hop.js';
 import { appendingProxy } from '../internal/appending-proxy.js';
 import { type ParsedIp, parseIp } from '../ip.js';
 import { ipRanges, matcherOf } from '../ranges.js';
@@ -55,7 +55,7 @@ function realIpReplaced(context: ReadContext, reading: Reading): ReadResult | un
  * as the next hop in, or the peer, records it. Leave it out when a group right after Traefik covers it. `originSecret`
  * is a header a Headers middleware sets with customRequestHeaders on the app's router.
  */
-export function traefik(options?: { at?: At; originSecret?: OriginSecret }): HopSpec {
+export function traefik(options?: { at?: At; originSecret?: OriginSecret | EnvOriginSecret }): HopSpec {
   return appendingProxy(
     {
       named: 'traefik',

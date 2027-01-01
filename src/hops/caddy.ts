@@ -7,7 +7,7 @@
 // socket, for which Caddy appends nothing. Both put the visitor where the hop in front's address should be, which fails
 // that hop's check.
 
-import { type At, type HopSpec, type OriginSecret, quote } from '../hop.js';
+import { type At, type EnvOriginSecret, type HopSpec, type OriginSecret, quote } from '../hop.js';
 import { appendingProxy } from '../internal/appending-proxy.js';
 
 /**
@@ -15,7 +15,7 @@ import { appendingProxy } from '../internal/appending-proxy.js';
  * peer, records it. Use 'unix' when Caddy proxies to the app's Unix socket. `originSecret` is a header it sets with
  * header_up inside reverse_proxy.
  */
-export function caddy(options?: { at?: At; originSecret?: OriginSecret }): HopSpec {
+export function caddy(options?: { at?: At; originSecret?: OriginSecret | EnvOriginSecret }): HopSpec {
   return appendingProxy(
     {
       named: 'caddy',

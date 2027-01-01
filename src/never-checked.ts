@@ -1,4 +1,5 @@
-// What can vouch for a chain's answers, worked out from the chain alone, and the 'never-checked' warning built on it.
+// What can vouch for a chain's answers, worked out from the chain and its secrets' modes, and the 'never-checked'
+// warning built on it. The modes can come from the environment, so nothing here runs before the first use.
 //
 // proof(chain, peer) applies the trust rule of the walk's step 3 (src/walk.ts) to the chain alone, without a request.
 //
@@ -6,7 +7,7 @@
 // 'no-peer' shape, and every other request whose peer isn't lost is 'peer'. Where every request of a shape already
 // fails 'no-peer', that reason's own warning says it and this one stays quiet.
 
-import type { CompiledChain, CompiledHop } from './hop.js';
+import { activeSecret, type CompiledChain, type CompiledHop, declaredBuckets, untilEnforced } from './hop.js';
 import type { WarningEvent } from './warnings.js';
 
 export type RequestShapeKey = 'peer' | 'no-peer';
@@ -49,15 +50,18 @@ function stopAt(hop: CompiledHop, innermost: boolean, peer: boolean): string | u
   }
 }
 
-/** What vouches for hop 1 on requests with (`peer`) or without a peer, or where the proof stops. */
-export function proof(chain: CompiledChain, peer: boolean): Proof {
+/**
+ * What vouches for hop 1 on requests with (`peer`) or without a peer, or where the proof stops. `on` is a hop whose
+ * secret counts although it is off.
+ */
+export function proof(chain: CompiledChain, peer: boolean, on?: CompiledHop): Proof {
   const { hops } = chain;
   if (hops.length === 0) return peer ? { vouch: { by: 'socket' } } : { stop: { hop: undefined, why: 'chain [] reads the visitor from the peer, and these requests have none' } };
   if (chain.platform !== undefined) return { vouch: { by: 'platform', hop: chain.platform } };
   let inner: Proof | undefined;
   for (let j = hops.length - 1; j >= 0; j--) {
     const hop = hops[j]!;
-    if (hop.definition.secret !== undefined) {
+    if (hop === on || activeSecret(hop) !== undefined) {
       inner = { vouch: { by: 'secret', hop } };
       continue;
     }
@@ -87,7 +91,7 @@ const SHAPES: Readonly<Record<RequestShapeKey, string>> = {
 
 /** What a declared address means for rate limits, including a Unix peer with no address. */
 function declaredPolicy(chain: CompiledChain, shape?: RequestShapeKey): string {
-  if (chain.declaredBuckets === 'address') {
+  if (declaredBuckets(chain) === 'address') {
     return "For declared answers, bucket() uses 'declared:<key>' per visitor address key. Callers who control the declared address can choose that key.";
   }
   if (shape === 'no-peer') return "Declared visitors here share the 'declared' bucket.";
@@ -98,13 +102,22 @@ function declaredPolicy(chain: CompiledChain, shape?: RequestShapeKey): string {
 export function bucketLines(chain: CompiledChain, shape?: RequestShapeKey): string[] {
   if (chain.hops.length === 0) return ["The checked visitor's address key, or 'unknown:<reason>'."];
   const lines = [declaredPolicy(chain, shape)];
-  if (chain.hops.some((hop) => hop.definition.secret?.enforce === false)) {
-    const failed = chain.declaredBuckets === 'address'
+  if (chain.hops.some((hop) => hop.definition.secret?.mode() === 'report-only')) {
+    const failed = declaredBuckets(chain) === 'address'
       ? "'unverified:<key>'"
       : shape === 'no-peer' ? "'unverified'" : "'unverified:peer:<key>' or 'unverified' without a peer key";
     lines.push(`On a report-only failure, known answers use ${failed} instead.`);
   }
   return lines;
+}
+
+/** What the bare call and within() give where every answer is declared. `there` narrows it to some requests. */
+export function declaredLine(chain: CompiledChain, there = ''): string {
+  const ends = untilEnforced(chain);
+  const every = `Every visitor address${there} is 'declared'`;
+  return ends === undefined
+    ? `${every}, so clientIp() returns undefined and within() returns false.`
+    : `${every}. clientIp() returns it until ${ends} is true (untilEnforced), and within() returns false.`;
 }
 
 /** The never-checked warning for `chain`, or undefined where an anchor is possible on both shapes. */
@@ -120,12 +133,16 @@ export function neverChecked(chain: CompiledChain): ((shape: RequestShapeKey, wa
   return (shape, warn) => {
     const stop = stops[shape];
     if (stop === undefined) return;
-    const fix = ` Give ${chain.hops[0]!.where} an origin secret${shape === 'no-peer' && peerWould ? ', or read the address where the runtime hands over the peer' : ''}.`;
+    const off = chain.hops.find((hop) => hop.definition.secret?.mode() === 'off' && 'vouch' in proof(chain, shape === 'peer', hop));
+    const secret =
+      off === undefined ? `Give ${chain.hops[0]!.where} an origin secret` : `Set ${off.definition.secret!.variables!.value}, the origin secret of ${off.where}`;
+    const fix = ` ${secret}${shape === 'no-peer' && peerWould ? ', or read the address where the runtime hands over the peer' : ''}.`;
+    const hidden = off?.definition.secret!.variables!.hidden;
     warn({
       code: 'never-checked',
       key: shape,
       message: () =>
-        `chain ${chain.label} can never answer 'checked' on ${SHAPES[shape]}: ${stop.why}. Every visitor address there is 'declared', so clientIp() returns undefined and within() returns false. ${bucketLines(chain, shape).join(' ')}${fix}`,
+        `chain ${chain.label} can never answer 'checked' on ${SHAPES[shape]}: ${stop.why}. ${declaredLine(chain, ' there')} ${bucketLines(chain, shape).join(' ')}${fix}${hidden === undefined ? '' : ` ${hidden}.`}`,
     });
   };
 }

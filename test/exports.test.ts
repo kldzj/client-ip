@@ -17,6 +17,7 @@ const MAIN = [
   'createClientIp',
   'fromEnv',
   'ipRanges',
+  'originSecretFromEnv',
   'proxies',
   'proxy',
   'proxyProtocolPeer',

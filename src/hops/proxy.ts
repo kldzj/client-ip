@@ -5,6 +5,7 @@ import {
   type At,
   compileAt,
   defineHop,
+  type EnvOriginSecret,
   HOP_NAMES,
   type HopDefinition,
   type HopSpec,
@@ -46,7 +47,7 @@ const PROXY_OPTIONS = ['name', 'writes', 'at', 'originSecret'];
  * cf-* header, since only Cloudflare writes those. Use cloudflare() or cloudflareTunnel() for Cloudflare.
  * createClientIp() reports bad options with the chain's other problems.
  */
-export function proxy(options: { name: string; writes: Writes; at?: At; originSecret?: OriginSecret }): HopSpec {
+export function proxy(options: { name: string; writes: Writes; at?: At; originSecret?: OriginSecret | EnvOriginSecret }): HopSpec {
   const issues: string[] = [];
   if (!isObject(options)) {
     const refused: HopDefinition = { name: 'proxy', kind: 'hop', at: { kind: 'none' }, issues: Object.freeze([`proxy() takes { name, writes, at, originSecret }, not ${shownOption(options)}.`]) };

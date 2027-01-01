@@ -37,7 +37,9 @@ bun add @kldzj/client-ip
 ## Quick start
 
 This example is for nginx on the same host as Node.js. For anything else, start at
-[Find your setup](#find-your-setup), [Next.js](#nextjs) or [Fly.io](#flyio).
+[Find your setup](#find-your-setup), [Next.js](#nextjs) or [Fly.io](#flyio). Three
+[example apps](https://github.com/kldzj/client-ip/tree/main/examples) start with Docker Compose. They run Next.js behind
+Cloudflare and Traefik, Hono behind nginx, and Node.js behind a load balancer with the PROXY protocol.
 
 Here nginx receives the visitor's connection directly. It connects to Node.js over IPv4 loopback in the same
 network namespace. The socket at the app gives you nginx's address. To pass on the visitor's address, leave
@@ -145,7 +147,8 @@ visitor's address to the request. A compromised Traefik behind Cloudflare could 
 `CF-Connecting-IP` and `X-Forwarded-For` to agree. The records and the peer could pass every check.
 
 An address can pass every range check and still be `'declared'`. For example, a subnet can include other callers
-besides your proxy. The bare call and `within()` require a checked, usable address. By default,
+besides your proxy. The bare call and `within()` require a checked, usable address. Only
+[`untilEnforced`](#rolling-out-the-secret) lets the bare call return a declared one for a while. By default,
 [`bucket()`](#rate-limit-keys) groups declared answers by peer. Without a peer key they share a bucket.
 Report-only secret failures have their own buckets. `explain()` shows both kinds of answer, internal requests
 and the reason for an unknown result.
@@ -171,11 +174,11 @@ and peer with [`bucket()`, `within()` and `explain()`](#the-instance).
 | [Next.js App Router](#nextjs) route handlers, `middleware.ts`, `proxy.ts` | `clientIp(request)` without a peer |
 | Next.js Server Components and Server Actions | `clientIp(await headers())` without a peer |
 
-If your Fetch `Request` or `Headers` has no peer, check the [platforms](#platforms) first. A proxy chain needs
-[a secret your proxy sets](#a-secret-your-proxy-sets) to give checked answers without a peer. If it can only
-give [declared answers](#checked-and-declared), the instance warns [`never-checked`](#warnings).
-`clientIp(request)` returns `undefined`. By default those visitors share the `declared` bucket. If a
-[report-only secret check fails](#rate-limit-keys), they share `unverified` instead.
+If your Fetch `Request` or `Headers` has no peer, check the [platforms](#platforms) first. A proxy chain needs [a secret
+your proxy sets](#a-secret-your-proxy-sets) to give checked answers without a peer. If it can only give [declared
+answers](#checked-and-declared), the instance warns [`never-checked`](#warnings). `clientIp(request)` returns
+`undefined`, or the declared address [while `untilEnforced` applies](#rolling-out-the-secret). By default those visitors
+share the `declared` bucket. If a [report-only secret check fails](#rate-limit-keys), they share `unverified` instead.
 
 Read the peer before the first `await`. A reset can leave Node.js without the socket address, and Bun's
 `requestIP()` can return `null` on a closed request. A socket passed as `peer` is read afresh on each call. If you
@@ -352,26 +355,91 @@ access blocked. See the [tunnel assumptions](#each-named-hop-assumes) before tru
 
 ### Rolling out the secret
 
-For a Cloudflare origin, verify the rule and headers on your own path. These steps describe what the library
-expects on each request.
+`originSecretFromEnv()` lets environment variables switch the check on, so the code below can ship before the secret
+exists. Each later step is a variable and a restart.
 
-1. Scope a request header Transform Rule to the app's hostnames. Use *Set static* to replace `x-origin-auth` with
-   the app's own [secret](#a-secret-your-proxy-sets), and use Full (strict) TLS to the origin.
-   Configure `originSecret: { header: 'x-origin-auth', value: fromEnv('CF_ORIGIN_SECRET'), enforce: false }`.
-2. While the rule is report-only, a missing or invalid header makes an otherwise known answer `'declared'`.
-   The bare call and `within()` reject that address. By default these requests share their peer's limit in
-   `unverified:peer:<peer key>` or share `unverified` when there is no peer key. The
-   [`declaredBuckets` option](#rate-limit-keys) also applies here. Other errors can still give an unknown result.
-   `describe()` shows the report-only setting.
-3. Before removing `enforce: false`, check real requests to each hostname. Look for `anchor: 'secret'` in
-   `explain()` and the correct hop in the trace. Watch [`secret-rule-missing`](#warnings) for at least a day to
-   find hostnames the rule missed. Resolve any gaps, including [Workers](#workers) on your own route. Treat `Host`
-   and `CF-Worker` as diagnostic clues only. A request can reach an exposed origin with either header supplied by
-   the caller.
+```ts
+// lib/client-ip.ts
+import { cloudflare, createClientIp, originSecretFromEnv, traefik } from '@kldzj/client-ip';
 
-To rotate, deploy `fromEnv('CF_ORIGIN_SECRET', 'CF_ORIGIN_SECRET_NEXT')` with both variables set. Switch the rule,
-then move the new value into `CF_ORIGIN_SECRET` and drop the second name. Any unset variable gives
-`'secret-unset'`, even during a rotation.
+export const clientIp = createClientIp({
+  chain: [
+    cloudflare({
+      originSecret: originSecretFromEnv({
+        header: 'x-origin-auth',
+        value: ['CF_ORIGIN_SECRET', 'CF_ORIGIN_SECRET_NEXT'],
+        enforce: 'CF_ORIGIN_ENFORCE',
+      }),
+    }),
+    traefik(),
+  ],
+  untilEnforced: 'accept-declared',
+});
+```
+
+Call `clientIp.describe()` at startup, as in [Quick start](#quick-start). It throws if the variables don't fit
+together. Refuse a request before anything else handles it. In a handler that returns a Fetch `Response`, as on Bun,
+Deno and Hono:
+
+```ts
+if (clientIp.refuses(request)) return new Response('Forbidden', { status: 403 });
+const visitor = clientIp(request);
+```
+
+In a Node.js handler, as with `node:http` and Express:
+
+```ts
+if (clientIp.refuses(req)) {
+  res.writeHead(403).end('Forbidden');
+  return;
+}
+const visitor = clientIp(req);
+```
+
+For Next.js, see the [`proxy.ts` example](#app-router-behind-cloudflare-and-traefik). Leave out paths that are called
+without passing the proxy, such as health probes and cron jobs in the cluster. Match them exactly.
+
+| Secrets | `CF_ORIGIN_ENFORCE` | Mode |
+|---|---|---|
+| All unset | Unset or `false` | Off. The chain works as it does without `originSecret`. [Cloudflare Workers](#hops) need `false`. |
+| All set | Unset or `false` | Report-only. A missing or wrong header makes an otherwise known answer `'declared'`. |
+| All set | `true` | Enforced. A missing or wrong header gives `'secret-failed'`. |
+| Anything else | | Error. `describe()` throws and `refuses()` is true for every request. |
+
+An empty variable counts as unset. Typical errors are a second secret left unset, a malformed value, the switch on
+`true` without any secret, or `True` in place of `true`. A variable the runtime can't read is an error too.
+
+1. Deploy the code without the variables, or on Cloudflare Workers with only `CF_ORIGIN_ENFORCE=false`. `describe()`
+   shows the secret as `OFF`.
+2. Generate two [secrets](#a-secret-your-proxy-sets) and set both variables in one deploy. With only one of them set,
+   every request is refused, whatever the switch says. Scope a request header Transform Rule to the app's hostnames and
+   use *Set static* to replace `x-origin-auth` with the first one. Use Full (strict) TLS to the origin. The check is now
+   report-only.
+3. Check real requests to each hostname. Look for `anchor: 'secret'` in `explain()` and the correct hop in the trace.
+   Watch [`secret-rule-missing`](#warnings) for at least a day to find hostnames the rule missed. Resolve any gaps,
+   including [Workers](#workers) on your own route. Treat `Host` and `CF-Worker` as diagnostic clues only. A request
+   can reach an exposed origin with either header supplied by the caller. Look for callers inside your network too.
+   Once the check is enforced, their failures are counted without a line of their own.
+4. Set `CF_ORIGIN_ENFORCE=true`. To go back, set it to `false`.
+
+By default a declared address is no answer. During the first three steps the bare call would return `undefined` for
+requests without a valid secret, and [`bucket()`](#rate-limit-keys) would count all visitors behind one proxy together.
+`untilEnforced: 'accept-declared'` is for an app that already has traffic. Until the check is enforced, the bare call
+also returns declared addresses, and `bucket()` counts as with `declaredBuckets: 'address'`. Anyone who can reach the
+app past the proxy can choose the address during that time. `within()` still needs a checked address, and [private
+addresses](#private-answers) are still rejected by default. Once the check is enforced, the option has no effect. It
+needs a chain with exactly one secret, given by `originSecretFromEnv()`.
+
+To rotate, keep both variables set the whole time.
+
+1. Put a fresh value into the variable the rule doesn't use and restart. The app accepts both values.
+2. Switch the rule to the fresh value and wait until requests arrive with it.
+3. Replace the retired value with another fresh one and restart. Until then the app accepts the retired value. Send it
+   to the app and check that the request is refused.
+
+If you don't need the switch, give the secret as `{ header: 'x-origin-auth', value: fromEnv('CF_ORIGIN_SECRET') }`. It
+is enforced unless you add `enforce: false`. Remove `untilEnforced`, which needs the switch. Any unset variable of
+`fromEnv()` gives `'secret-unset'`, even during a rotation.
 
 Anything that records or forwards request headers can leak the secret. Redact it in logs, error trackers,
 Cloudflare Logpush and Instant Logs. Avoid copying all incoming headers into outbound requests, Worker subrequests
@@ -387,13 +455,14 @@ to your verified origin, and never log or echo it.
 A same-zone Worker can change `X-Real-IP` on a fresh request and affect both `cf-connecting-ip` and Cloudflare's
 `X-Forwarded-For` entry. Agreement between those fields cannot detect that change.
 
-A Worker on another zone can be on another account, on another zone of yours or on `workers.dev`. Requests
-through a proxied hostname can carry the zone's valid secret and the shared address `2a06:98c0:3600::103`.
-When `cloudflare()`, `cloudflareTunnel()` or `'cloudflare-worker'` gives that address as the answer, it is
-`'declared'`. The bare call returns `undefined` and `within()` is false. By default these requests share their
-peer's bucket or `declared` without a peer key. With [`declaredBuckets: 'address'`](#rate-limit-keys) and the
-default prefix they share `declared:2a06:98c0:3600::/64`. A failed report-only secret puts a known answer in an
-unverified bucket instead. An unknown result keeps its `unknown:<reason>` bucket.
+A Worker on another zone can be on another account, on another zone of yours or on `workers.dev`. Requests through a
+proxied hostname can carry the zone's valid secret and the shared address `2a06:98c0:3600::103`. When `cloudflare()`,
+`cloudflareTunnel()` or `'cloudflare-worker'` gives that address as the answer, it is `'declared'`. The bare call
+returns `undefined` and `within()` is false. Before the secret is enforced, [`untilEnforced`](#rolling-out-the-secret)
+makes the bare call return the address, even with a valid secret. By default these requests share their peer's bucket or
+`declared` without a peer key. With [`declaredBuckets: 'address'`](#rate-limit-keys) and the default prefix they share
+`declared:2a06:98c0:3600::/64`. A failed report-only secret puts a known answer in an unverified bucket instead. An
+unknown result keeps its `unknown:<reason>` bucket.
 
 Warnings can include `CF-Worker`, such as a zone name or a `workers.dev` subdomain. The label can vary across
 accounts. It does not get its own rate-limit key or establish who called the origin.
@@ -641,8 +710,9 @@ or `proxy-suspected` when the forwarding headers on a direct private or loopback
 For checked answers, `bucket()` still uses the address key. Many visitors may share that key. Declared answers
 follow the [declared bucket policy](#rate-limit-keys).
 
-Use `privateVisitors: true` only when these are real visitor addresses, as on a LAN or VPN. The answer must still
-be checked. A checked `'next-dev'` loopback address works without this option.
+Use `privateVisitors: true` only when these are real visitor addresses, as on a LAN or VPN. The answer must still be
+checked, except [while `untilEnforced` applies](#rolling-out-the-secret). A checked `'next-dev'` loopback address works
+without this option.
 
 ## Each named hop assumes
 
@@ -843,6 +913,7 @@ try {
 }
 ```
 
+- Next.js only logs an error thrown in `instrumentation.ts` and keeps running. `process.exit(1)` is what stops it.
 - `createClientIp()` validates the chain immediately. Secret functions and platform checks run on the first
   `describe()` or request and keep their result. Restart the process to pick up a new value.
 - `rangesFromEnv()` reads on first use. Create allowlists in the module imported at startup, so `describe()` checks
@@ -854,6 +925,8 @@ try {
 ### App Router behind Cloudflare and Traefik
 
 This production example assumes the path visitor → Cloudflare → TCP load balancer → Traefik → Next.js App Router.
+Until `CF_ORIGIN_SECRET` is set, `refuses()` is true for every request. During a rollout, keep the `lib/client-ip.ts`
+from [Rolling out the secret](#rolling-out-the-secret) instead. The rest of this section works with either file.
 
 ```ts
 // lib/client-ip.ts
@@ -891,17 +964,66 @@ without any `declaredBuckets` option. A missing origin secret header gives `unkn
 With a valid secret, conflicting visitor records give `unknown:conflict`. If Traefik drops Cloudflare's
 forwarded entry, the trace shows a skipped comparison and the secret can still give a checked answer.
 
+Call [`refuses()`](#the-instance) in `proxy.ts` to answer 403 before a page or route runs. In Next.js 15 the file is
+`middleware.ts` and the function `middleware`.
+
+```ts
+// proxy.ts
+import { clientIp } from './lib/client-ip';
+
+// called without passing Cloudflare, and open to anyone who can reach the app
+const exempt = new Set(['/api/health']);
+
+export function proxy(request: Request) {
+  if (exempt.has(new URL(request.url).pathname)) return;
+  if (clientIp.refuses(request)) return new Response('Forbidden', { status: 403 });
+}
+
+export const config = { matcher: ['/((?!_next/static/).*)'] };
+```
+
+Nothing checks a path that the matcher leaves out. Here it leaves out only the build's static files, which are public
+anyway. Keep the exempt paths as few as possible too. A job among them needs a check of its own, as in
+[In-cluster calls](#in-cluster-calls).
+
+Next.js buffers the request bodies of all paths the matcher covers and cuts them off at 10 MB. For larger uploads, raise
+`experimental.proxyClientMaxBodySize` (`middlewareClientMaxBodySize` in Next.js 15). If a route has to stream its
+uploads, add the route to the matcher's exceptions, such as `_next/static/|api/upload$`. It is then unprotected until it
+calls `refuses()` itself. This example uses your own `saveUpload`.
+
+```ts
+// app/api/upload/route.ts
+import { clientIp } from '../../../lib/client-ip';
+
+export async function POST(request: Request) {
+  // proxy.ts doesn't run here
+  if (clientIp.refuses(request)) return new Response('Forbidden', { status: 403 });
+  await saveUpload(request);
+  return new Response(null, { status: 204 });
+}
+```
+
+- The image optimizer fetches local files through the middleware without any headers. Imported images work because the
+  matcher leaves out `_next/static/`. For files in `public/`, `next/image` fails unless their paths are left out too.
+- If `proxy.ts` removes the secret before it forwards the request headers, `refuses()` in a route refuses valid requests
+  as well. So does the check of the page that Next.js fetches from itself after a server action redirects.
+
 ## In-cluster calls
 
-Apart from a checked `'next-dev'` loopback answer, `clientIp.internal(request)` requires a
-`proxies({ at })` group. It recognises records that end inside the group's range without evidence of the outermost
-hop. Evidence includes that hop's configured secret header and, for Cloudflare, `cf-connecting-ip` or `cf-ray`.
-If the records end there with any of those headers present, the group reports `'missing'`. An enforced secret
-failure takes precedence.
+Apart from a checked `'next-dev'` loopback answer, `clientIp.internal(request)` requires a `proxies({ at })` group. It
+recognises records that end inside the group's range without evidence of the outermost hop. Evidence includes that hop's
+secret header, unless the secret is [off](#rolling-out-the-secret), and, for Cloudflare, `cf-connecting-ip` or `cf-ray`.
+If the records end there with any of those headers present, the group reports `'missing'`. An enforced secret failure
+takes precedence.
 
 An internal result is declared. Always authenticate the caller separately. A caller that can reach the app's
 port, or a load balancer that changes the apparent source, can make external traffic look internal. Check NodePort,
 LoadBalancer, `hostPort`, source address translation and PROXY protocol settings on the actual path.
+
+[`refuses()`](#the-instance) therefore refuses an internal result too if an enforced secret is missing. To let your own
+services in, write `!clientIp.internal(request) && clientIp.refuses(request)`. That is safe only if every outside
+request passes a proxy that appends the caller's real address to `X-Forwarded-For`. An exposed port or translated source
+address breaks it.
 
 In a local Kubernetes test, a Pod that called a NodePort appeared as a node, even with
 `externalTrafficPolicy: Local`. [When the proxy's address changes](#when-the-proxys-address-changes) covers what the
@@ -973,6 +1095,7 @@ Use `clientIp.bucket(request)` to group requests that should share a limit. If y
 For authenticated endpoints, see [Combining account and network limits](#combining-account-and-network-limits).
 
 The `declaredBuckets` option on `createClientIp()` controls how to count [declared answers](#checked-and-declared).
+[`untilEnforced`](#rolling-out-the-secret) uses `'address'` until the secret is enforced.
 In both modes, declared traffic has separate buckets and can't spend a checked visitor's allowance. For a known
 answer with a failed [report-only secret](#rolling-out-the-secret), use the unverified rows below.
 
@@ -990,6 +1113,11 @@ By default, rotating a declared address can't give a caller a fresh bucket. This
 the same peer key (or none) and the same report-only result. A malformed record can still move a request into an
 unknown bucket. If an enforced rule misses a hostname, its visitors can all fall into `unknown:secret-failed`.
 Watch for [warnings](#warnings) when rolling out a rule.
+
+On a chain without a Cloudflare hop, anyone can send `CF-Ray`, `CF-Worker` or `CF-Connecting-IP` and be counted under
+`unknown:edge-address`. That is one more allowance, which all such requests share. If your proxy removes the three
+headers, those requests count under the visitor's address. In nginx, add
+`proxy_set_header CF-Ray "";` and the same line for the other two.
 
 The peer is the [socket address](#where-the-peer-exists) or the `peer` you pass in its place. This includes a
 [decoded PROXY source](#proxy-protocol-on-nodejs). The library never takes the peer from an HTTP header. A Unix
@@ -1071,17 +1199,17 @@ On an authenticated endpoint, use two independent limits. For example, allow 10 
 and 100 per minute per network. The account limit follows a user across networks. The network limit bounds traffic
 across accounts. Give it more room because offices, households and mobile networks can share an address.
 
-Read the visitor and bucket before the first `await`. Use a verified account ID and your app's session and limiter
+Call `explain()` before the first `await`. Use a verified account ID and your app's session and limiter
 functions. Share the limiter state across replicas. In your request handler, check both limits before accepting
 the report.
 
 ```ts
-const visitor = clientIp(request);
-const network = `report:network:${clientIp.bucket(request)}`;
+const result = clientIp.explain(request);
+const network = `report:network:${result.bucket}`;
 
 const session = await getVerifiedSession(request);
 if (!session) return new Response(null, { status: 401 });
-if (!visitor) return new Response(null, { status: 403 });
+if (result.kind !== 'known' || !result.usable) return new Response(null, { status: 403 });
 
 const account = `report:account:${session.user.id}`;
 if (!(await accountLimit.allow(account)) || !(await networkLimit.allow(network))) {
@@ -1089,9 +1217,9 @@ if (!(await accountLimit.allow(account)) || !(await networkLimit.allow(network))
 }
 ```
 
-This endpoint requires a checked, usable address. A setup that gives only declared answers rejects every request
-here. Using only a combined `${userId}:${bucket}` key would give the account a fresh allowance each time its network
-changes.
+This endpoint requires a checked, usable address, also [while `untilEnforced`](#rolling-out-the-secret) lets the bare
+call return declared ones. A setup that gives only declared answers rejects every request here. Using only a combined
+`${userId}:${bucket}` key would give the account a fresh allowance each time its network changes.
 
 ## Warnings
 
@@ -1119,7 +1247,8 @@ export const clientIp = createClientIp({
 | `never-checked` | The instance cannot anchor an answer for this request shape, e.g. a proxy with only a peer check on App Router | Once per instance and request shape |
 | `dev-loopback` | The first `'next-dev'` request explains the assumptions for trusting loopback | Once |
 
-`count` tracks occurrences since the last warning for that key. Warnings are deduplicated across package copies
+`count` tracks occurrences since the last warning for that key. Every call reads the request again, so a failing
+request counts once for `refuses()` and once more for `clientIp()`. Warnings are deduplicated across package copies
 in one global scope. Edge middleware counts separately. Each code stores at most 1,000 keys and groups further
 keys as “other”. Hourly warnings wait for a new occurrence after the interval. There are no timers.
 
@@ -1173,9 +1302,10 @@ A `proxies()` group adds no members. `'next-dev'` supplies `Host: localhost:3000
 `server: 'socket'`, a `'unix'` hop gives a Unix peer.
 
 Use test credentials, because `simulate()` puts the configured origin secret into the request. It refuses an unset
-secret. Keep the output out of logs and snapshots. The specific `Request` it creates skips platform checks at
-request time. A copy does not. Configuration checks still run, including the development requirement when creating
-a `'next-dev'` instance. `simulate()` throws a `ClientIpConfigError` when `NODE_ENV` is `production`.
+secret, and adds none while [`originSecretFromEnv()`](#rolling-out-the-secret) is off. Keep the output out of logs and
+snapshots. The specific `Request` it creates skips platform checks at request time. A copy does not. Configuration
+checks still run, including the development requirement when creating a `'next-dev'` instance. `simulate()` throws a
+`ClientIpConfigError` when `NODE_ENV` is `production`.
 
 ## API
 
@@ -1189,6 +1319,7 @@ Checks the chain and returns the instance. Every problem in the chain is collect
 | `chain` | `readonly Hop[]` in order from visitor to app. With no HTTP proxy hops use `[]` and pass the peer | required |
 | `ipv6Prefix` | Groups IPv6 visitors and global IPv6 peers by prefix, 1–128 | `64` |
 | `declaredBuckets` | [Count declared answers](#rate-limit-keys) by `'peer'` or `'address'` | `'peer'` |
+| `untilEnforced` | `'accept-declared'` lets the bare call return declared addresses [until the secret is enforced](#rolling-out-the-secret) | none |
 | `privateVisitors` | Accept private, loopback, link-local and CGNAT answers, for a LAN-only or VPN-only app | `false` |
 | `onWarning` | `(warning: ClientIpWarning) => void`, or `false` for none | `console.warn` |
 
@@ -1199,12 +1330,18 @@ anything a request holds. `describe()` takes no request.
 
 | Method | Returns |
 |---|---|
-| `clientIp(request, options?)` | The canonical address (RFC 5952, IPv4-mapped as IPv4) for a checked result allowed by the [private address policy](#private-answers). Otherwise `undefined`. |
+| `clientIp(request, options?)` | The canonical address (RFC 5952, IPv4-mapped as IPv4) for a checked result allowed by the [private address policy](#private-answers). Otherwise `undefined`. [`untilEnforced`](#rolling-out-the-secret) adds declared addresses for a while. |
 | `bucket(request, options?)` | The [rate-limit bucket](#rate-limit-keys) for this outcome. |
-| `within(request, ranges, options?)` | True only if the bare call returns an address inside `ranges` (an `IpRanges` or `EnvRanges`). |
+| `within(request, ranges, options?)` | True only for a checked address that the bare call returns and that is inside `ranges` (an `IpRanges` or `EnvRanges`). |
+| `refuses(request, options?)` | True if the request lacks a valid [enforced origin secret](#rolling-out-the-secret) or the variables of `originSecretFromEnv()` are in error. Answer it with 403. |
 | `internal(request, options?)` | True for an [internal group result](#in-cluster-calls) or a checked `'next-dev'` loopback answer. It doesn't authenticate the caller. |
 | `explain(request, options?)` | [The answer or reason, evidence and bucket](#explain). |
 | `describe()` | A configuration summary with assumptions, bucket policy and snapshot dates. |
+
+`refuses()` checks the secret itself. `'no-peer'` and `'edge-address'` [come before](#explain) `'secret-failed'`, so
+comparing the reason in `explain()` can miss a request without the secret. With several secrets, each one can refuse.
+A report-only secret never does. An [internal group result](#in-cluster-calls) without the secret is refused. A valid
+secret with broken address records isn't, and the address is `undefined`.
 
 `explain()` includes declared addresses. Its result is JSON-serialisable. Traces can contain full IP addresses.
 
@@ -1250,15 +1387,31 @@ outside the group needs its own disjoint range. Groups cannot anchor the chain. 
 ordinary proxy immediately outside it with its own `at` gives `'no-peer'`, since its own address and its record
 cannot be distinguished. See [In-cluster calls](#in-cluster-calls) for internal results.
 
-`originSecret` is `{ header, value, enforce? }`. The value is a secret, a list for rotation or a function that returns
-one of these. The function runs once, at first use. Each value must be base64url and at least 32 characters long.
-The incoming header must contain exactly one matching value. A duplicate line is invalid. The default is
-`enforce: true`. With `enforce: false`, a failed comparison makes an otherwise known answer `'declared'` and puts it
-in an [unverified bucket](#rate-limit-keys) for [rollout](#rolling-out-the-secret).
+`originSecret` is `{ header, value, enforce? }` or the result of `originSecretFromEnv()`. The value is a secret, a list
+for rotation or a function that returns one of these. The function runs once, at first use. Each value must be base64url
+and at least 32 characters long. The incoming header must contain exactly one matching value. A duplicate line is
+invalid. The default is `enforce: true`. With `enforce: false`, a failed comparison makes an otherwise known answer
+`'declared'` and puts it in an [unverified bucket](#rate-limit-keys) for [rollout](#rolling-out-the-secret).
 
 `fromEnv(name, ...rotation)` returns such a function. It reads the named environment variables at first use.
 Messages name the variables and omit their values. An unset, empty or unreadable variable (for example, in Deno
 without environment access) gives `'secret-unset'`, even during a rotation or report-only rollout.
+
+`originSecretFromEnv({ header, value, enforce })` reads the secret and the switch that enforces it from the environment.
+`value` is the name of a variable or a list of names, and `enforce` is the name of the switch. The
+[table of modes](#rolling-out-the-secret) shows how they combine. All variables are read once, at first use, so a build
+doesn't need them.
+
+- Deno needs `--allow-env` for the variables.
+- On Cloudflare Workers, `process.env` holds them with `nodejs_compat` and a compatibility date from 2025-04-01. The
+  library can't tell an unset variable from a missing one there, so leaving all of them unset is an error. Set the
+  switch to `false` to keep the check off.
+- A name consists of letters, digits and `_`, and doesn't start with a digit. Words such as `true` and `off` are
+  refused, because `enforce: process.env.NAME` passes the switch's value. Names and headers that look generated, such as
+  `x-proof-a1b2c3d4`, are refused too. Use short words separated by `_`, or by `-` in a header.
+- Messages omit the variables' values. If you pass the secret itself as a name, they hide it when it looks generated or
+  has lower-case letters. A short secret in capitals is shown, and so is a short one given as `header`.
+- All hops of a chain have to come from the same version of this package as `createClientIp()`.
 
 `createClientIp()` checks the chain as a whole. Proxy ranges cannot overlap Cloudflare's edge ranges, and `/0`
 is invalid as a hop range. Unknown names can get spelling suggestions. For nginx and HAProxy use `proxy()` with
@@ -1274,7 +1427,7 @@ configured value. For a known answer, `key` is the visitor's [address key](#rate
 
 | Kind | Fields |
 |---|---|
-| `'known'` | `ip`, `version` (4 or 6), `key`, `trust` (`'checked'` or `'declared'`), `anchor` when checked (`'peer'`, `'secret'`, `'platform'` or `'dev-loopback'`), `header` (absent for an answer from the peer), and `usable`, what the bare call and `within()` go by. |
+| `'known'` | `ip`, `version` (4 or 6), `key`, `trust` (`'checked'` or `'declared'`), `anchor` when checked (`'peer'`, `'secret'`, `'platform'` or `'dev-loopback'`), `header` (absent for an answer from the peer), and `usable`, which is true for a checked address that the [private address policy](#private-answers) allows. |
 | `'internal'` | `origin` gives the apparent source inside your network. Always declared. |
 | `'unknown'` | `reason`, `message`, and a `hint` when there is one. |
 
@@ -1307,11 +1460,11 @@ including the [shared Worker address](#workers). See the [bucket table](#rate-li
 ### Exports
 
 `@kldzj/client-ip` exports `createClientIp`, the hop functions `cloudflare`, `cloudflareTunnel`, `traefik`, `caddy`,
-`proxy` and `proxies`, `proxyProtocolPeer`, `fromEnv`, `ipRanges`, `rangesFromEnv`, `rateLimitKey`, and the classes
-`ClientIpConfigError` and `ClientIpWarning`. The types are `ClientIp`, `ClientIpOptions`, `Hop`, `HopName`, `HopSpec`,
-`At`, `Writes`, `ListHeader`, `SingleHeader`, `OriginSecret`, `Secret`, `Explanation`, `Known`, `Internal`, `Unknown`,
-`UnknownReason`, `IpRanges`, `EnvRanges`, `RangeInput`, `RequestLike`, `PeerOption`, `PeerLike`, `SocketLike` and
-`ProxyProtocolHeader`.
+`proxy` and `proxies`, `proxyProtocolPeer`, `fromEnv`, `originSecretFromEnv`, `ipRanges`, `rangesFromEnv`,
+`rateLimitKey`, and the classes `ClientIpConfigError` and `ClientIpWarning`. The types are `ClientIp`,
+`ClientIpOptions`, `Hop`, `HopName`, `HopSpec`, `At`, `Writes`, `ListHeader`, `SingleHeader`, `OriginSecret`,
+`EnvOriginSecret`, `Secret`, `Explanation`, `Known`, `Internal`, `Unknown`, `UnknownReason`, `IpRanges`, `EnvRanges`,
+`RangeInput`, `RequestLike`, `PeerOption`, `PeerLike`, `SocketLike` and `ProxyProtocolHeader`.
 
 `@kldzj/client-ip/testing` exports `simulate` and the types `SimulateOptions` and `Simulated`.
 
