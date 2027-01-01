@@ -75,6 +75,8 @@ jobs:
             echo
             echo "### After merging"
             echo
+            echo "If Cloudflare's ranges changed, copy them to \`trustedIPs\` in \`examples/nextjs-cloudflare-traefik/traefik/traefik.yaml\`."
+            echo
             echo "Set package.json to the next version, add a line under its \`## <version>\` heading in CHANGELOG.md, and release it. The release commit adds the heading's date."
           } > "$RUNNER_TEMP/snapshots/body.md"
           cat "$RUNNER_TEMP/snapshots/body.md" >> "$GITHUB_STEP_SUMMARY"

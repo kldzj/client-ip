@@ -1,0 +1,15 @@
+{
+  "name": "client-ip-node-proxy-protocol",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "@kldzj/client-ip": "1.0.0-rc.1",
+    "@kldzj/proxy-protocol": "2.0.0-rc.3"
+  }
+}

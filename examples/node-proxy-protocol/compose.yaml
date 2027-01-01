@@ -1,0 +1,39 @@
+services:
+  haproxy:
+    image: haproxy:3.4.11-alpine3.25@sha256:3b41d541392187c5cacf411a92e79e91201c250c1b89a501459a13ea0c042f25
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - ./haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+    networks:
+      web:
+        ipv4_address: 10.87.2.2 # server.js accepts PROXY headers from this address only
+    depends_on: [app]
+    healthcheck:
+      test: wget -q -O /dev/null http://127.0.0.1:8080/health
+      interval: 10s
+      start_period: 30s
+      start_interval: 1s
+    cap_drop: [ALL]
+    mem_limit: 128m
+
+  # No ports, so HAProxy is the only way in from outside.
+  app:
+    build: .
+    init: true
+    environment:
+      PRIVATE_VISITORS: ${PRIVATE_VISITORS:-false}
+    networks:
+      web:
+        ipv4_address: 10.87.2.3
+    cap_drop: [ALL] # without NET_RAW a container can't take over HAProxy's address
+    mem_limit: 256m
+
+networks:
+  # Give every service you add here cap_drop: [NET_RAW] or [ALL], or it could take over HAProxy's address.
+  web:
+    ipam:
+      config:
+        - subnet: 10.87.2.0/24
+          gateway: 10.87.2.1
+          ip_range: 10.87.2.128/25 # for other containers, so that none of them gets HAProxy's address

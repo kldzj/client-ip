@@ -1,0 +1,68 @@
+name: Examples
+# Starts each app in examples/ and sends it real and forged requests. Pull requests test the package built from the
+# branch. The weekly run tests the version on npm that each lockfile names.
+on:
+  pull_request:
+    paths:
+      - .github/workflows/examples.yml
+      - examples/**
+      - package.json
+      - pnpm-lock.yaml
+      - scripts/**
+      - src/**
+      - tsconfig*.json
+  schedule:
+    - cron: '41 5 * * 3'
+  workflow_dispatch:
+    inputs:
+      published:
+        description: Test the published version
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  lockfiles:
+    name: Lockfiles
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Setup Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Check the integrity hashes
+        run: node examples/test/lockfiles.mjs
+  example:
+    name: ${{ matrix.example }}
+    strategy:
+      fail-fast: false
+      matrix:
+        example: [hono-nginx, nextjs-cloudflare-traefik, node-proxy-protocol]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Setup pnpm
+        uses: pnpm/setup@731dfb6463bbd11c11fd0ee11fe00ed0e36d48a1 # v3.2.0
+        with:
+          install: false
+          cache: true
+      - name: Setup Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - name: Install
+        run: pnpm install --frozen-lockfile
+      - name: Build
+        run: pnpm build
+      - name: Test the example
+        run: node "examples/test/$EXAMPLE.mjs" ${{ (github.event_name == 'schedule' || inputs.published) && '--published' || '' }}
+        env:
+          EXAMPLE: ${{ matrix.example }}

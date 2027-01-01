@@ -1,0 +1,21 @@
+{
+  "name": "client-ip-hono-nginx",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "start": "node server.ts",
+    "typecheck": "tsc"
+  },
+  "dependencies": {
+    "@hono/node-server": "2.2.0",
+    "@kldzj/client-ip": "1.0.0-rc.1",
+    "hono": "5.0.7"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.12",
+    "typescript": "7.1.2"
+  }
+}

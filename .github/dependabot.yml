@@ -1,0 +1,27 @@
+version: 2
+multi-ecosystem-groups:
+  examples:
+    schedule:
+      interval: monthly
+updates:
+  - package-ecosystem: npm
+    directories:
+      - /examples/hono-nginx
+      - /examples/nextjs-cloudflare-traefik
+      - /examples/node-proxy-protocol
+    patterns: ['*']
+    multi-ecosystem-group: examples
+  - package-ecosystem: docker
+    directories:
+      - /examples/hono-nginx
+      - /examples/nextjs-cloudflare-traefik
+      - /examples/node-proxy-protocol
+    patterns: ['*']
+    multi-ecosystem-group: examples
+  - package-ecosystem: docker-compose
+    directories:
+      - /examples/hono-nginx
+      - /examples/nextjs-cloudflare-traefik
+      - /examples/node-proxy-protocol
+    patterns: ['*']
+    multi-ecosystem-group: examples

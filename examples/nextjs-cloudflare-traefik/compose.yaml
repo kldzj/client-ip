@@ -1,0 +1,32 @@
+services:
+  traefik:
+    image: traefik:v3.8.3@sha256:1b619d8d1a5b81c0669c88bb131d09e8fbf578f5105e6d4bc516121ef7db0a09
+    user: "65532:65532"
+    environment:
+      APP_HOST: ${APP_HOST:?copy .env.example to .env}
+    ports:
+      - "127.0.0.1:8443:8443"
+    volumes:
+      - ./traefik:/etc/traefik:ro
+    depends_on:
+      app:
+        condition: service_healthy
+    healthcheck:
+      test: traefik healthcheck
+      interval: 10s
+      start_period: 30s
+      start_interval: 1s
+    cap_drop: [ALL]
+    mem_limit: 256m
+
+  # No ports, so Traefik is the only way in from outside.
+  app:
+    build: .
+    env_file: .env
+    healthcheck:
+      test: wget -q -O /dev/null http://127.0.0.1:3000/api/health
+      interval: 10s
+      start_period: 30s
+      start_interval: 1s
+    cap_drop: [ALL]
+    mem_limit: 512m

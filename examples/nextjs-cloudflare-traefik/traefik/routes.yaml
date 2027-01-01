@@ -1,0 +1,17 @@
+http:
+  routers:
+    app:
+      entryPoints: [websecure]
+      rule: 'Host(`{{ env "APP_HOST" }}`)'
+      service: app
+  services:
+    app:
+      loadBalancer:
+        servers:
+          - url: http://app:3000
+
+# Traefik makes its own certificate until you put Cloudflare's into traefik/certs/ and uncomment this.
+# tls:
+#   certificates:
+#     - certFile: /etc/traefik/certs/origin.pem
+#       keyFile: /etc/traefik/certs/origin.key
