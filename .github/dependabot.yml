@@ -9,6 +9,9 @@ updates:
       - /examples/hono-nginx
       - /examples/nextjs-cloudflare-traefik
       - /examples/node-proxy-protocol
+    # Dependabot also finds the library's devDependencies in the parent folder and can't update them from here.
+    allow:
+      - dependency-type: production
     patterns: ['*']
     multi-ecosystem-group: examples
   - package-ecosystem: docker
